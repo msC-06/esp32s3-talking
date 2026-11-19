@@ -24,6 +24,7 @@
 #include "app_wifi_store.h"
 
 #include "esp_log.h"
+#include "esp_attr.h"               /* EXT_RAM_BSS_ATTR */
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
@@ -43,8 +44,8 @@ static const char *TAG = "APP_WIFI_NVS";
 
 /* ============================ 内部状态 ============================ */
 
-/** 内存里的名单（下标 0..s_count-1 有效） */
-static app_wifi_cred_t   s_list[APP_WIFI_STORE_MAX];
+/** 内存里的名单（下标 0..s_count-1 有效；读写有互斥锁，放 PSRAM 不占内部 RAM） */
+EXT_RAM_BSS_ATTR static app_wifi_cred_t s_list[APP_WIFI_STORE_MAX];
 static int               s_count = 0;
 /** 全局序号计数器：每用一次 +1，写到 NVS 的 csq */
 static uint32_t          s_seq   = 0;

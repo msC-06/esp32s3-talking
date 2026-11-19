@@ -16,8 +16,10 @@
 #include "sdkconfig.h"              /* CONFIG_LWIP_SNTP_MAX_SERVERS */
 #include "esp_log.h"
 #include "esp_sntp.h"
+#include "esp_heap_caps.h"              /* MALLOC_CAP_SPIRAM */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"     /* xTaskCreatePinnedToCoreWithCaps */
 
 static const char *TAG = "APP_TIME";
 
@@ -127,9 +129,10 @@ esp_err_t app_time_start(void)
     setenv("TZ", APP_TIME_TZ, 1);
     tzset();
 
-    if (xTaskCreatePinnedToCore(time_task, "app_time", APP_TIME_TASK_STACK, NULL,
+    if (xTaskCreatePinnedToCoreWithCaps(time_task, "app_time", APP_TIME_TASK_STACK, NULL,
                                 APP_TIME_TASK_PRIO, &s_task,
-                                APP_TIME_TASK_CORE) != pdPASS) {
+                                APP_TIME_TASK_CORE,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         s_task = NULL;
         ESP_LOGE(TAG, "对时任务创建失败（内存不足？）");
         return ESP_ERR_NO_MEM;
@@ -153,17 +156,29 @@ esp_err_t app_time_sync_once(uint32_t timeout_ms)
      * 默认 1 小时）才会重试，而我们开机时多半因为“还没连上”失败过，
      * 不主动重启就要等一小时才有时间。
      * 已经同步成功的情况由调用方（对时任务）负责不要再频繁调用。 */
+    /* 对时期间临时关 WiFi 省电（要在 restart 之前，让第一个 SNTP 包就在不休眠状态下发出）：
+     * MIN/MAX_MODEM 下 AP 会把 SNTP 回包（UDP）压到 DTIM 才发，手机热点这类 AP
+     * 经常直接丢掉 —— 这就是“时间同步经常失败”的主因。
+     * 对时只用几秒，结束后自动回原档位（软省电期间仍是 MAX_MODEM）。 */
+    app_wifi_net_busy_begin();
     esp_sntp_restart();
 
+    bool     synced = false;
     uint32_t waited = 0;
     while (waited < timeout_ms) {
         if (app_time_is_synced()) {
-            return ESP_OK;
+            synced = true;
+            break;
         }
         vTaskDelay(pdMS_TO_TICKS(200));
         waited += 200;
     }
-    return app_time_is_synced() ? ESP_OK : ESP_ERR_TIMEOUT;
+    if (!synced) {
+        synced = app_time_is_synced();
+    }
+
+    app_wifi_net_busy_end();
+    return synced ? ESP_OK : ESP_ERR_TIMEOUT;
 #endif
 }
 

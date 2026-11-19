@@ -61,7 +61,8 @@ CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_FREERTOS_HZ=1000
 
 # HTTPS 客户端 + JSON 解析需要足够多的 socket 与根证书
-CONFIG_LWIP_MAX_SOCKETS=10
+# ASR / LLM / Tavily 串行，同时最多 1 条 HTTPS + SNTP/DNS，6 个 socket 足够
+CONFIG_LWIP_MAX_SOCKETS=6
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS=y
 CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
@@ -82,6 +83,14 @@ CONFIG_LWIP_FALLBACK_DNS_SERVER_ADDRESS="223.5.5.5"
 # 注意 UPDATE_DELAY 是 lwip 自己的重试周期（默认 1 小时），
 # 本工程不依赖它：对时任务连上 WiFi 后会主动 esp_sntp_restart() 重试。
 CONFIG_LWIP_SNTP_MAX_SERVERS=3
+
+# ---------- 内存优化：裁剪用不到的 WiFi / LWIP 功能（省内部 RAM + 固件体积） ----------
+# 本设备只做 STA 客户端，不开热点、不用 802.1X 企业认证
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
+# 三个云端接口（百度 ASR / DeepSeek / Tavily）与 SNTP 均走 IPv4，关闭 DHCP server 与 IPv6
+CONFIG_LWIP_DHCPS=n
+CONFIG_LWIP_IPV6=n
 
 # 初始化的 main 任务要建界面/开机动画，栈给大一点
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192

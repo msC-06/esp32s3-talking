@@ -45,9 +45,11 @@
 #include "app_bus.h"                /* 只在“TF 卡写不进但已存 NVS”时提醒一下界面 */
 
 #include "my_drivers/lcd.h"
+#include "my_drivers/audio/audio.h"  /* 音量：audio_set_volume / audio_get_volume */
 #include "my_drivers/sdcard/sdcard.h"
 
 #include "esp_log.h"
+#include "esp_attr.h"               /* EXT_RAM_BSS_ATTR */
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -67,6 +69,10 @@ static int  s_backlight = -1;
 static int32_t s_sleep_ms = -1;
 /** IMU 唤醒灵敏度档位（-1 = 还没初始化，0/1/2 见 APP_POWER_IMU_SENS_*） */
 static int8_t  s_imu_sens = -1;
+/** 语音播报开关（-1 = 还没初始化，0 = 关，1 = 开） */
+static int8_t  s_tts_on   = -1;
+/** 扬声器音量 0~100（-1 = 还没初始化；只存 NVS，开机后在 audio_init 之后应用） */
+static int8_t  s_volume   = -1;
 /** 最近一次写盘是否成功（只用于日志去重，避免反复刷屏） */
 static bool s_last_save_ok = true;
 
@@ -97,14 +103,14 @@ static bool         s_nvs_hint_shown = false;
  * 开机那次在界面创建之前就结束了，两者不会并发；而且下面每个缓冲
  * 在一次调用里只被用一次、用完即弃，所以静态复用是安全的。
  * --------------------------------------------------------------------------- */
-static char s_write_text[SETTINGS_TEXT_MAX];    /* 要写进卡里的文本 */
-static char s_read_buf[SETTINGS_TEXT_MAX];      /* 从卡里读出来的原始内容 */
-static char s_first_line[192];                  /* 第一行（日志用） */
-static char s_escape_buf[256];                  /* 转义后的第一行（日志用） */
-static char s_hex_buf[3 * 24 + 8];              /* 前 24 字节 HEX（日志用） */
-static char s_dir_path[320];                    /* 目录项完整路径（排查用） */
-static char s_selftest_report[640];             /* 底层自检的结果文本（失败路径才用） */
-static char s_probe_report[320];                /* 写入速度探测结果 */
+static char s_write_text[SETTINGS_TEXT_MAX];    /* 要写进卡里的文本（DMA 红线，留内部 RAM） */
+static char s_read_buf[SETTINGS_TEXT_MAX];      /* 从卡里读出来的原始内容（DMA 红线，留内部 RAM） */
+EXT_RAM_BSS_ATTR static char s_first_line[192];                  /* 第一行（日志用） */
+EXT_RAM_BSS_ATTR static char s_escape_buf[256];                  /* 转义后的第一行（日志用） */
+EXT_RAM_BSS_ATTR static char s_hex_buf[3 * 24 + 8];              /* 前 24 字节 HEX（日志用） */
+EXT_RAM_BSS_ATTR static char s_dir_path[320];                    /* 目录项完整路径（排查用） */
+EXT_RAM_BSS_ATTR static char s_selftest_report[640];             /* 底层自检的结果文本（失败路径才用） */
+EXT_RAM_BSS_ATTR static char s_probe_report[320];                /* 写入速度探测结果 */
 
 /* ============================ NVS 后端（TF 卡不可用时的兜底） ============================ */
 
@@ -213,6 +219,22 @@ static int settings_clamp(int percent)
 {
     if (percent < APP_LCD_BRIGHTNESS_MIN) {
         percent = APP_LCD_BRIGHTNESS_MIN;
+    }
+    if (percent > 100) {
+        percent = 100;
+    }
+    return percent;
+}
+
+/**
+ * @brief  音量归一化：0~100（下限是 0，用户可以把喇叭拖到静音）
+ *
+ * @note   和亮度不同，音量没有“别调到全黑”的问题，所以下限就是 0。
+ */
+static int settings_volume_clamp(int percent)
+{
+    if (percent < APP_AUDIO_VOLUME_MIN) {
+        percent = APP_AUDIO_VOLUME_MIN;
     }
     if (percent > 100) {
         percent = 100;
@@ -687,6 +709,37 @@ esp_err_t app_settings_init(void)
         }
     }
 
+    /* ---------- 1.7 语音播报开关（同上，只存 NVS，默认开启） ---------- */
+    s_tts_on = APP_TTS_DEFAULT_ON ? 1 : 0;
+    if (settings_nvs_open()) {
+        uint8_t   v = 0;
+        esp_err_t e = nvs_get_u8(s_nvs, APP_SETTINGS_NVS_KEY_TTS, &v);
+        if (e == ESP_OK) {
+            s_tts_on = (v != 0) ? 1 : 0;
+            ESP_LOGI(TAG, "NVS 里的语音播报开关：%s", (s_tts_on != 0) ? "开" : "关");
+        } else {
+            ESP_LOGI(TAG, "NVS 里还没有语音播报开关，用默认（%s）",
+                     APP_TTS_DEFAULT_ON ? "开" : "关");
+        }
+    }
+
+    /* ---------- 1.8 扬声器音量（同上，只存 NVS；**这里只读不应用**） ----------
+     * 为什么不在这一步就调 audio_set_volume：app_settings_init() 在 audio_init() 之前跑，
+     * 那时 ES8311 还没打开，设增益会返回 ESP_ERR_INVALID_STATE。
+     * 所以读到的值先放在 s_volume 里，由 app.c 在音频初始化之后调
+     * app_settings_apply_volume() 一次性应用（和 TTS 开关的处理方式一致）。 */
+    s_volume = (int8_t)settings_volume_clamp(APP_AUDIO_VOLUME_DEFAULT_UI);
+    if (settings_nvs_open()) {
+        uint8_t   v = 0;
+        esp_err_t e = nvs_get_u8(s_nvs, APP_SETTINGS_NVS_KEY_VOLUME, &v);
+        if (e == ESP_OK) {
+            s_volume = (int8_t)settings_volume_clamp((int)v);
+            ESP_LOGI(TAG, "NVS 里的音量：%u%%（归一后 %d%%）", (unsigned)v, (int)s_volume);
+        } else {
+            ESP_LOGI(TAG, "NVS 里还没有音量设置，用默认 %d%%", APP_AUDIO_VOLUME_DEFAULT_UI);
+        }
+    }
+
     /* ---------- 2. 立即应用（越早越好：lcd_init 里背光是 100%） ---------- */
     esp_err_t err = lcd_brightness_set(s_backlight);
     if (err != ESP_OK) {
@@ -698,7 +751,6 @@ esp_err_t app_settings_init(void)
              s_backlight, where, s_seq, APP_LCD_BRIGHTNESS_MIN, APP_LCD_BRIGHTNESS_DEFAULT);
     return ESP_OK;
 }
-
 int app_settings_get_backlight(void)
 {
     if (s_backlight < 0) {
@@ -885,6 +937,97 @@ esp_err_t app_settings_set_imu_sensitivity(uint8_t level)
              : (lvl == APP_POWER_IMU_SENS_STRONG) ? "强"
                                                   : "中",
              (unsigned)lvl);
+    return ESP_OK;
+}
+
+/* ============================ 语音播报开关 ============================ */
+
+bool app_settings_get_tts_enabled(void)
+{
+    if (s_tts_on < 0) {
+        return (APP_TTS_DEFAULT_ON != 0);
+    }
+    return (s_tts_on != 0);
+}
+
+esp_err_t app_settings_set_tts_enabled(bool on)
+{
+    s_tts_on = on ? 1 : 0;
+
+    if (!settings_nvs_open()) {
+        ESP_LOGW(TAG, "NVS 不可用，语音播报开关只在本次运行有效");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = nvs_set_u8(s_nvs, APP_SETTINGS_NVS_KEY_TTS, (uint8_t)s_tts_on);
+    if (err == ESP_OK) {
+        err = nvs_commit(s_nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "保存语音播报开关失败：%s", esp_err_to_name(err));
+        return err;
+    }
+
+    ESP_LOGI(TAG, "语音播报开关已保存：%s", on ? "开" : "关");
+    return ESP_OK;
+}
+
+/* ============================ 音量 ============================ */
+
+int app_settings_get_volume(void)
+{
+    if (s_volume < 0) {
+        return settings_volume_clamp(APP_AUDIO_VOLUME_DEFAULT_UI);
+    }
+    return s_volume;
+}
+
+esp_err_t app_settings_apply_volume(void)
+{
+    int       v   = app_settings_get_volume();
+    esp_err_t err = audio_set_volume(v, NULL);
+    if (err != ESP_OK) {
+        /* 只在开机时调用，失败基本就是“音频没初始化成功”，不必刷屏 */
+        ESP_LOGW(TAG, "应用音量 %d%% 失败：%s", v, esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(TAG, "音量已应用：%d%%", v);
+    return ESP_OK;
+}
+
+esp_err_t app_settings_set_volume(int percent, bool persist)
+{
+    s_volume = (int8_t)settings_volume_clamp(percent);
+
+    /* 先让喇叭立刻变（拖动要跟手），再考虑存盘 —— 和亮度同一套顺序 */
+    esp_err_t err = audio_set_volume(s_volume, NULL);
+    if (err != ESP_OK) {
+        /* 拖到一半音频失败了也不要放弃存盘：值本身是对的，下次开机照样能生效 */
+        ESP_LOGW(TAG, "设置音量 %d%% 失败：%s", (int)s_volume, esp_err_to_name(err));
+        if (!persist) {
+            return err;
+        }
+    }
+
+    if (!persist) {
+        return ESP_OK;
+    }
+
+    if (!settings_nvs_open()) {
+        ESP_LOGW(TAG, "NVS 不可用，音量只在本次运行有效");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    err = nvs_set_u8(s_nvs, APP_SETTINGS_NVS_KEY_VOLUME, (uint8_t)s_volume);
+    if (err == ESP_OK) {
+        err = nvs_commit(s_nvs);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "保存音量失败：%s", esp_err_to_name(err));
+        return err;
+    }
+
+    ESP_LOGI(TAG, "音量已保存：%d%%", (int)s_volume);
     return ESP_OK;
 }
 

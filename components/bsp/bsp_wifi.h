@@ -42,6 +42,26 @@ typedef struct {
 /** 连接 AP 的默认超时（毫秒），可用 bsp_wifi_set_connect_timeout() 修改 */
 #define BSP_WIFI_CONNECT_TIMEOUT_MS 15000
 
+/* ---------- DNS 策略 ----------
+ *
+ * 实测：连 Windows 电脑热点（ICS，网段 192.168.137.x）时，DHCP 下发的 DNS 就是那台
+ * PC 自己，它的域名转发经常几秒不回甚至直接丢，日志表现为
+ *   esp-tls: couldn't get hostname for :vop.baidu.com: getaddrinfo() returns 202
+ * （202 = EAI_FAIL）。而 lwip 对**每台** DNS 服务器都要重试 4 次（约 7 秒）才换下一台，
+ * 两台都超时才报错 —— 一次 esp_http_client_open 就这样白耗 13 秒，
+ * 一次语音识别被拖到 20 秒以上。
+ *
+ * 对策：连上后把公共 DNS 排到最前面（lwip 按 server_idx 顺序问），
+ * 原来 DHCP 给的那台降级为“兜底”。绝大多数网络下 30~50ms 就能解析完；
+ * 万一连的是只能走本地 DNS 的网络（企业网/强制门户），7 秒后照样自动退回兜底，
+ * 只是慢一点，不会解析不了。
+ *
+ * 把这个宏改成 0 就恢复“完全用 DHCP 下发的 DNS”的原始行为。
+ */
+#define BSP_WIFI_DNS_PREFER_PUBLIC  1
+#define BSP_WIFI_DNS_PUBLIC_MAIN    "223.5.5.5"     /* 阿里公共 DNS */
+#define BSP_WIFI_DNS_PUBLIC_BACKUP  "119.29.29.29"  /* 腾讯公共 DNS */
+
 /* ============================ 初始化/反初始化 ============================ */
 
 /**
@@ -116,6 +136,20 @@ void bsp_wifi_set_auto_reconnect(bool enable);
  *         唤醒后要记得调回 false，否则语音上传会明显变慢。
  */
 esp_err_t bsp_wifi_set_power_save(bool enable);
+
+/**
+ * @brief  标记“正在收发大流量”，期间强制 WIFI_PS_NONE（永不休眠）
+ *
+ * @note   成对调用，内部是引用计数，允许嵌套。计数 >0 时基础省电档被临时忽略：
+ *         MIN_MODEM/MAX_MODEM 下 STA 会周期性休眠，AP 把下行帧（TCP ACK、
+ *         HTTP 响应、SNTP 回包）压到 DTIM 才发，手机热点这类 AP 经常丢，
+ *         表现是上行发送缓冲区 8~10 秒排不出去（Poll timeout）、取 token 超时、
+ *         对时失败。上传音频 / LLM 请求 / 对时前后包一层即可。
+ *         计数归零后自动回到基础档（MIN 或 MAX，取决于 set_power_save）。
+ * @return ESP_OK 已生效；ESP_ERR_INVALID_STATE WiFi 还没初始化
+ */
+esp_err_t bsp_wifi_ps_busy_begin(void);
+esp_err_t bsp_wifi_ps_busy_end(void);
 
 /**
  * @brief  设置连接超时时间

@@ -50,9 +50,12 @@ esp_err_t app_asr_init(void);
  *         ESP_ERR_TIMEOUT 网络超时；
  *         ESP_FAIL 鉴权失败 / 服务端返回错误（详见 out 里的文字）
  *
- * @note   内部自带两级重试：取 token 超时重试一次；识别没拿到服务端响应时，
- *         链路正常就等 1.5 秒换新连接重试，链路断了则最多等
- *         APP_ASR_WAIT_LINK_MS 等 WiFi 重连成功后再重试。
+ * @note   可靠性：
+ *           · token 取回后会存进 NVS（百度 token 有效期 30 天），开机直接从 NVS 复用，
+ *             绝大多数情况下不用再联网取，避开了“取不到/超时”；
+ *           · 确实需要联网取时，内部最多尝试 APP_ASR_TOKEN_RETRY_MAX 次（线性退避）；
+ *           · 识别没拿到服务端响应时，链路正常就等 1.5 秒换新连接重试，链路断了则最多等
+ *             APP_ASR_WAIT_LINK_MS 等 WiFi 重连成功后再重试。
  */
 esp_err_t app_asr_recognize(const int16_t *pcm, size_t bytes, char *out, size_t out_size);
 
@@ -76,6 +79,21 @@ void app_asr_reset_token(void);
  * @brief  当前是否已经缓存了可用的 token
  */
 bool app_asr_has_token(void);
+
+/**
+ * @brief  取一份**已缓存**的 access_token（给其它百度服务复用，例如语音合成）
+ *
+ * @param  out      输出缓冲
+ * @param  out_size 缓冲大小（token 实测约 88 字节，给 192 足够）
+ * @return ESP_OK 拿到；ESP_ERR_INVALID_STATE 还没有可用 token；ESP_ERR_INVALID_ARG 参数非法
+ *
+ * @note   **只读缓存，不会联网去取**。这是刻意的：
+ *         取 token 用的 s_token_url / s_token_resp 是静态缓冲，如果允许在别的任务里
+ *         （例如语音播报任务）联网取 token，就会和 ASR 的取 token 流程并发写同一块内存。
+ *         所以这里只做拷贝；没有 token 时由调用方跳过这次功能。
+ *         正常路径下 token 在开机预热（app_asr_prefetch_token）时就有了。
+ */
+esp_err_t app_asr_get_token(char *out, size_t out_size);
 
 #ifdef __cplusplus
 }

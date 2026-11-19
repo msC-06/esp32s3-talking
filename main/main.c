@@ -15,6 +15,7 @@
 
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_idf_version.h"        /* esp_get_idf_version() */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -22,6 +23,7 @@
 #include "my_drivers/board/board.h"
 
 /* app：开机动画 + 对话应用 */
+#include "app_config.h"             /* APP_FW_VERSION */
 #include "app_splash.h"
 #include "app.h"
 
@@ -51,7 +53,15 @@ static const char *TAG = "main";
 
 void app_main(void)
 {
+    /* ================= 开机版本信息 =================
+     * 放在最前面：烧录后看串口日志第一屏就能确认跑的是不是最新固件。
+     *   · APP_FW_VERSION —— 手动维护的版本号（见 app_config.h 第 0.6 节）
+     *   · 编译时间        —— 编译器自动生成，每次重新编译都会变
+     * 对不上号就说明烧的是旧固件（或 VSCode 里的编译还在循环、没真正产出新 bin）。 */
     ESP_LOGI(TAG, "================ 程序启动 ================");
+    ESP_LOGI(TAG, "固件版本: %s", APP_FW_VERSION);
+    ESP_LOGI(TAG, "编译时间: %s %s", __DATE__, __TIME__);
+    ESP_LOGI(TAG, "IDF 版本: %s  |  目标芯片: ESP32-S3", esp_get_idf_version());
 
     /* 1. 板级初始化（聚合层）：
      *    I2C -> PCA9557 -> QMI8658 -> SPI -> 液晶屏/LVGL -> TF 卡

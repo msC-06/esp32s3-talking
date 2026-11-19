@@ -27,6 +27,7 @@
  */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"     /* xTaskCreatePinnedToCoreWithCaps */
 
 #include "app_mem.h"
 #include "app_config.h"
@@ -286,10 +287,11 @@ esp_err_t app_mem_monitor_init(void)
         return ESP_OK;
     }
 
-    /* 1. 先建监控任务（打印需要足够的栈） */
-    if (xTaskCreatePinnedToCore(mem_monitor_task, "app_mem",
+    /* 1. 先建监控任务（打印需要足够的栈；栈放 PSRAM 不占内部堆） */
+    if (xTaskCreatePinnedToCoreWithCaps(mem_monitor_task, "app_mem",
                                 APP_MEM_TASK_STACK, NULL, APP_MEM_TASK_PRIO,
-                                &s_task, APP_CPU_NET_CORE) != pdPASS) {
+                                &s_task, APP_CPU_NET_CORE,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "内存监控任务创建失败");
         s_task = NULL;
         return ESP_ERR_NO_MEM;

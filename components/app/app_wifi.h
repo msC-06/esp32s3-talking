@@ -89,6 +89,28 @@ bool app_wifi_wait_connected(uint32_t timeout_ms);
 /** 当前 IP 字符串（未连接返回 "0.0.0.0"） */
 const char *app_wifi_ip(void);
 
+/**
+ * @brief  标记“网络忙碌”（上传音频 / LLM 请求 / 对时），期间临时关掉 WiFi 省电
+ *
+ * @note   成对调用，内部引用计数（可嵌套），计数归零自动恢复原省电档。
+ *         关闭省电的理由：MIN/MAX_MODEM 下 STA 周期性休眠，AP 会把下行的
+ *         TCP ACK / HTTP 响应压到 DTIM 才发，手机热点这类 AP 常常丢帧，
+ *         于是上行发送缓冲区 8~10 秒排不出去（Poll timeout），表现为上传失败、
+ *         取 token 超时、NTP 对时失败。大流量期间关省电可以直接根治。
+ *         空闲时仍回 MIN_MODEM，避免 AP 以“长时间无帧”为由踢掉设备。
+ */
+void app_wifi_net_busy_begin(void);
+void app_wifi_net_busy_end(void);
+
+/**
+ * @brief  立刻做一次 DNS 预热（把常用域名解析好塞进 lwip 缓存）
+ *
+ * @note   非阻塞：只是给预热任务发个通知，马上返回。按下录音键时调一下，
+ *         等用户说完（1~15 秒）时缓存已经热了，ASR 请求不用再等 DNS。
+ *         预热任务自身也会每 APP_DNS_WARM_INTERVAL_MS 自动跑一次。
+ */
+void app_wifi_dns_warm_kick(void);
+
 /* ============================ 扫描（界面用） ============================ */
 
 /**

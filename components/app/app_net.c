@@ -10,6 +10,7 @@
 #include "app_config.h"
 #include "app_asr.h"
 #include "app_llm.h"
+#include "app_tts.h"                /* 流式增量 -> 语音播报 */
 #include "app_wifi.h"
 
 #include "esp_log.h"
@@ -40,7 +41,8 @@ EXT_RAM_BSS_ATTR static char s_llm_reply[APP_TEXT_MAX_LEN];
 /**
  * @brief  LLM 流式正文增量回调（在网络任务上下文里同步执行）
  *
- * @note   这里**只做一件事**：把这一小段正文投递给界面队列（打字机自己逐字显示）。
+ * @note   这里**只做两件事**：把这一小段正文投递给界面队列（打字机自己逐字显示），
+ *         以及喂给语音播报（app_tts_feed 只做 memcpy + 通知播报任务，不联网不阻塞）。
  *         不在回调里碰 LVGL 控件——跨线程操作控件会随机崩，
  *         而且阻塞在这里会拖慢 HTTP 收包。
  */
@@ -52,6 +54,7 @@ static void net_llm_delta_cb(const char *text, void *ctx)
     }
     ESP_LOGD(TAG, "流式增量 %u 字节", (unsigned)strlen(text));
     app_bus_post_chat(CHAT_MSG_AI_DELTA, text);
+    app_tts_feed(text);         /* 语音播报关闭时是空操作 */
 }
 
 /* ============================ 对外接口 ============================ */
@@ -141,9 +144,14 @@ void app_net_task(void *arg)
          * 那时状态机才收到结果，就会把状态重新推成 AI_TYPING 而永远等不到回报。 */
         if (err == ESP_OK) {
             app_bus_post_llm(true, s_llm_reply);
+            /* 正文已经全部喂给播报模块了，告诉它“没有后半句了”，
+             * 让它把缓冲里最后一句话也念完（否则会一直等着下一个增量） */
+            app_tts_end();
         } else {
             ESP_LOGW(TAG, "LLM 失败: %s（%s）", esp_err_to_name(err), s_llm_reply);
             app_bus_post_llm(false, s_llm_reply);
+            /* 失败的这轮不播报：错误说明没必要念，也不会和下一轮叠在一起 */
+            app_tts_cancel();
         }
         app_bus_post_chat(CHAT_MSG_AI_END, NULL);
     }

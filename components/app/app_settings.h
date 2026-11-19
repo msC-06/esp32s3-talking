@@ -110,6 +110,62 @@ uint8_t app_settings_get_imu_sensitivity(void);
  */
 esp_err_t app_settings_set_imu_sensitivity(uint8_t level);
 
+/* ============================ 语音播报开关 ============================ */
+
+/**
+ * @brief  语音播报是否开启
+ *
+ * @return true = 收到大模型回复时用语音念出来；false = 只显示文字。
+ *         没有存过时返回 APP_TTS_DEFAULT_ON（默认开启）。
+ *
+ * @note   和休眠超时/IMU 灵敏度一样只存内部 NVS（键 tts_on），不进 TF 卡设置文件：
+ *         TF 卡上的文件格式已经稳定（背光），不再往里加字段，避免“手改过设置文件的人”
+ *         升级后被写成两种格式。
+ */
+bool app_settings_get_tts_enabled(void);
+
+/**
+ * @brief  设置语音播报开关并持久化到 NVS
+ *
+ * @param  on true = 开启，false = 关闭
+ * @return ESP_OK 已保存；NVS 打不开/写失败时返回错误码（内存里的值仍然已更新）
+ *
+ * @note   本函数只负责“存”，真正开关播报要同时调 app_tts_set_enabled()。
+ */
+esp_err_t app_settings_set_tts_enabled(bool on);
+
+/* ============================ 音量 ============================ */
+
+/**
+ * @brief  当前扬声器音量（0~100）
+ *
+ * @return 0 = 静音，100 = 最大；没存过时返回 APP_AUDIO_VOLUME_DEFAULT_UI（60）。
+ *
+ * @note   行为与亮度完全一致：拖动滑条时只生效不存盘，松手才存 NVS（键 volume）。
+ *         和背光不同的一点：音量的“读取”只走 NVS，不参与 TF 卡设置文件的 seq 比较。
+ */
+int app_settings_get_volume(void);
+
+/**
+ * @brief  设置扬声器音量
+ *
+ * @param  percent 0~100，越界自动收敛
+ * @param  persist true = 同时写 NVS；false = 只让它立刻生效（拖动滑条时用）
+ * @return ESP_OK 成功；音频未初始化或 NVS 写失败时返回错误码
+ *         （内存里的值仍然已更新，界面显示不会回退）
+ */
+esp_err_t app_settings_set_volume(int percent, bool persist);
+
+/**
+ * @brief  把读到的音量应用到音频驱动（开机用）
+ *
+ * @return ESP_OK 成功；~ESP_ERR_INVALID_STATE 表示音频还没初始化
+ *
+ * @note   **必须在 audio_init() 成功之后调用**：NVS 是在 app_settings_init() 里读的，
+ *         那时 ES8311 还没打开，没法设 DAC 增益。所以拆成两步。
+ */
+esp_err_t app_settings_apply_volume(void);
+
 /* ============================ 其它 ============================ */
 
 /** TF 卡当前是否可用（挂载成功） */

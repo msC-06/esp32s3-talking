@@ -32,6 +32,7 @@
 #include "app_http.h"
 #include "app_time.h"               /* 把当前时间写进 system 提示词 */
 #include "app_web_search.h"
+#include "app_wifi.h"               /* 网络大流量期间临时关 WiFi 省电 */
 #include "app_mem.h"                /* 阶段打点：定位内部堆的低水位落在哪一段 */
 
 #include "esp_log.h"
@@ -102,7 +103,7 @@ typedef struct {
     } tools[LLM_TOOL_MAX];
 } llm_stream_t;
 
-static llm_stream_t s_stream;
+EXT_RAM_BSS_ATTR static llm_stream_t s_stream;
 
 /* ============================ 小工具 ============================ */
 
@@ -955,6 +956,12 @@ esp_err_t app_llm_chat_stream(const char *user_text, app_llm_delta_cb_t cb, void
     bool      got_delta = false;
     esp_err_t err       = ESP_FAIL;
 
+    /* 请求期间按“网络大流量”处理：临时关掉 WiFi 省电。
+     * MIN/MAX_MODEM 下 AP 会把下行数据压到 DTIM，手机热点容易丢帧，
+     * 流式回复会“卡住不动”甚至半路断流；关掉省电后下行连续，流更顺。
+     * （web_search 内部还会再套一层，引用计数支持嵌套） */
+    app_wifi_net_busy_begin();
+
     /* 1. 先试流式 */
 #if APP_LLM_STREAM_ENABLE
     err = llm_run(user_text, true, cb, cb_ctx, reply, reply_size, &got_delta);
@@ -977,6 +984,8 @@ esp_err_t app_llm_chat_stream(const char *user_text, app_llm_delta_cb_t cb, void
         ESP_LOGI(TAG, "AI 回复（%u 字节，%s）：%s", (unsigned)strlen(reply),
                  got_delta ? "流式" : "整段", reply);
     }
+
+    app_wifi_net_busy_end();
     return err;
 }
 

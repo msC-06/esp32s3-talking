@@ -9,11 +9,13 @@
 #include "app_bus.h"
 #include "app_config.h"
 #include "app_power.h"          /* 软省电期间屏蔽录音键（按键只当唤醒） */
+#include "app_tts.h"            /* 按下时打断正在播报的语音（避免回声进麦克风） */
 #include "app_wifi.h"           /* 按下录音键前先看 WiFi 连没连（未连接就不录音、不上传） */
 
 #include "bsp/bsp_gpio.h"
 
 #include "esp_log.h"
+#include "esp_attr.h"           /* EXT_RAM_BSS_ATTR：非 DMA 静态缓冲放 PSRAM */
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -46,7 +48,7 @@ static bool               s_timeout_fired = false;  /*!< 本次按下是否已�
  *        放局部变量会直接写穿自己的栈（现象：任务莫名跑飞）。
  *        只有本任务读这两个队列，所以静态复用是安全的。
  */
-static app_text_msg_t     s_rx_msg;
+EXT_RAM_BSS_ATTR static app_text_msg_t s_rx_msg;
 
 /**
  * “界面打字”兜底超时（lv_tick 无关，用 FreeRTOS tick 计）
@@ -197,6 +199,10 @@ bool app_key_is_pressed(void)
  */
 static void flow_begin_recording(void)
 {
+    /* 趁用户说话的这几秒，后台把 ASR/LLM 的域名解析好（非阻塞，只发个通知）。
+     * 松手后上传时直接命中 lwip 缓存，省掉可能十几秒的 DNS 等待。 */
+    app_wifi_dns_warm_kick();
+
     app_bus_post_audio_cmd(APP_AUDIO_CMD_START, false);
     app_bus_set_state(APP_STATE_RECORDING);
     app_bus_post_chat(CHAT_MSG_STATUS, "录音中... 松开发送");
@@ -269,6 +275,16 @@ void app_key_task(void *arg)
                     app_power_notify_activity();
                     ESP_LOGI(TAG, "软省电中：录音键已屏蔽，本次按键只用于唤醒");
                     break;
+                }
+                /*
+                 * 打断语音播报：
+                 * 播报期间麦克风是空闲的，一旦开始录音，喇叭里的声音就会被录进去
+                 * （回声），识别结果会变成“AI 自己说的话”。所以任何一次按下都先掐掉播报，
+                 * 用户想“不等它念完直接说”也有了这个入口。
+                 */
+                if (app_tts_is_speaking()) {
+                    ESP_LOGI(TAG, "按键按下：打断当前语音播报");
+                    app_tts_stop();
                 }
                 if (app_bus_is_ui_modal() || app_bus_is_ui_page()) {
                     /* 界面上正开着弹窗（背光设置 / WiFi 列表 / 输密码）或设置二级页，

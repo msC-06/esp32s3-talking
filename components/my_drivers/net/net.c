@@ -66,6 +66,16 @@ esp_err_t net_set_power_save(bool enable)
     return bsp_wifi_set_power_save(enable);
 }
 
+esp_err_t net_ps_busy_begin(void)
+{
+    return bsp_wifi_ps_busy_begin();
+}
+
+esp_err_t net_ps_busy_end(void)
+{
+    return bsp_wifi_ps_busy_end();
+}
+
 /* ============================ 扫描 ============================ */
 
 int net_scan(net_ap_info_t *buffer, uint16_t max_count)

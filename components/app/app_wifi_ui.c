@@ -44,6 +44,7 @@
 #include "my_drivers/font_hzk16/hzk16.h"
 
 #include "esp_log.h"
+#include "esp_attr.h"               /* EXT_RAM_BSS_ATTR */
 #include "lvgl.h"
 
 static const char *TAG = "APP_WIFI_UI";
@@ -74,7 +75,7 @@ static lv_obj_t   *s_pwd_mask  = NULL;
 static lv_obj_t   *s_pwd_hint  = NULL;
 static lv_obj_t   *s_pwd_ok    = NULL;      /*!< 【连接】按钮（提交后禁用，防连点） */
 static lv_obj_t   *s_pwd_ta    = NULL;
-static char        s_pwd_ssid[APP_WIFI_SSID_MAX_LEN + 1];
+EXT_RAM_BSS_ATTR static char s_pwd_ssid[APP_WIFI_SSID_MAX_LEN + 1];
 static bool        s_pwd_secure = true;
 
 /* ---- 轮询与版本号 ---- */
@@ -86,10 +87,10 @@ static bool        s_scan_timeout  = false;  /*!< 已经提示过“扫描超时
 static uint32_t    s_close_at      = 0;      /*!< 连接成功后延迟关闭（0 = 不关） */
 
 /* ---- 缓冲区：都在静态区（LVGL 任务栈只有 7KB，别放大数组到栈上） ---- */
-static app_wifi_ap_t s_aps[APP_WIFI_SCAN_LIST_MAX];
+EXT_RAM_BSS_ATTR static app_wifi_ap_t s_aps[APP_WIFI_SCAN_LIST_MAX];
 static int           s_aps_n;
-static char          s_saved_pw[APP_WIFI_PASS_MAX_LEN + 1];
-static char          s_text[96];
+EXT_RAM_BSS_ATTR static char          s_saved_pw[APP_WIFI_PASS_MAX_LEN + 1];
+EXT_RAM_BSS_ATTR static char          s_text[96];
 
 /* ============================ 通用小控件 ============================ */
 

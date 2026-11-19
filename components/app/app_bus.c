@@ -12,7 +12,9 @@
 
 #include "esp_log.h"
 #include "esp_attr.h"
+#include "esp_heap_caps.h"              /* MALLOC_CAP_SPIRAM（队列放 PSRAM） */
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"     /* xQueueCreateWithCaps：队列放 PSRAM */
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
@@ -27,6 +29,7 @@ static QueueHandle_t asr_result_queue  = NULL;  /*!< ASR 结果 */
 static QueueHandle_t llm_result_queue  = NULL;  /*!< LLM 结果 */
 static QueueHandle_t chat_msg_queue    = NULL;  /*!< 聊天消息 */
 static QueueHandle_t ui_event_queue    = NULL;  /*!< 界面回报事件 */
+static QueueHandle_t tts_msg_queue     = NULL;  /*!< 语音播报消息 */
 
 /** 当前业务状态：32 位对齐读写，单写者 + 多读者，无需加锁 */
 static volatile app_state_t s_state = APP_STATE_IDLE;
@@ -129,9 +132,19 @@ esp_err_t app_bus_init(void)
     chat_msg_queue   = xQueueCreate(APP_CHAT_QUEUE_LEN,  sizeof(chat_msg_t));
     ui_event_queue   = xQueueCreate(APP_UI_QUEUE_LEN,    sizeof(app_ui_event_t));
 
+    /* 语音播报队列：512 条 × 8 字节 = 4KB，放 PSRAM（内部 RAM 很紧）。
+     * 为什么它需要这么大：生产者（网络流式吐字）比消费者（3 字/秒的语速）
+     * 快一个数量级，队列就是蓄水池，装不下就会丢字。详见 app_config.h。 */
+    tts_msg_queue    = xQueueCreateWithCaps(APP_TTS_QUEUE_LEN, sizeof(app_tts_msg_t),
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (tts_msg_queue == NULL) {
+        ESP_LOGW(TAG, "PSRAM 建队列失败，语音播报队列退回内部 RAM（4KB）");
+        tts_msg_queue = xQueueCreate(APP_TTS_QUEUE_LEN, sizeof(app_tts_msg_t));
+    }
+
     if (key_event_queue == NULL || audio_ctrl_queue == NULL || pcm_queue == NULL ||
         asr_result_queue == NULL || llm_result_queue == NULL || chat_msg_queue == NULL ||
-        ui_event_queue == NULL) {
+        ui_event_queue == NULL || tts_msg_queue == NULL) {
         ESP_LOGE(TAG, "队列创建失败（内部 RAM 不足？）");
         return ESP_ERR_NO_MEM;
     }
@@ -146,9 +159,10 @@ esp_err_t app_bus_init(void)
     s_ui_typing = false;
     s_ui_modal  = false;
     s_ui_page   = false;
-    ESP_LOGI(TAG, "队列就绪：key=%d audio=%d pcm=%d asr=%d llm=%d chat=%d ui=%d",
+    ESP_LOGI(TAG, "队列就绪：key=%d audio=%d pcm=%d asr=%d llm=%d chat=%d ui=%d tts=%d",
              APP_KEY_QUEUE_LEN, APP_AUDIO_QUEUE_LEN, APP_PCM_QUEUE_LEN,
-             APP_ASR_QUEUE_LEN, APP_LLM_QUEUE_LEN, APP_CHAT_QUEUE_LEN, APP_UI_QUEUE_LEN);
+             APP_ASR_QUEUE_LEN, APP_LLM_QUEUE_LEN, APP_CHAT_QUEUE_LEN, APP_UI_QUEUE_LEN,
+             APP_TTS_QUEUE_LEN);
     return ESP_OK;
 }
 
@@ -161,6 +175,23 @@ QueueHandle_t app_bus_asr_queue(void)   { return asr_result_queue; }
 QueueHandle_t app_bus_llm_queue(void)   { return llm_result_queue; }
 QueueHandle_t app_bus_chat_queue(void)  { return chat_msg_queue; }
 QueueHandle_t app_bus_ui_queue(void)    { return ui_event_queue; }
+QueueHandle_t app_bus_tts_queue(void)   { return tts_msg_queue; }
+
+/* ============================ 语音播报消息 ============================ */
+
+esp_err_t app_bus_post_tts(const app_tts_msg_t *msg, uint32_t timeout_ms)
+{
+    if (msg == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (tts_msg_queue == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* 消息只有 8 字节，直接拷进队列，不需要静态暂存区 */
+    return (xQueueSend(tts_msg_queue, msg, pdMS_TO_TICKS(timeout_ms)) == pdTRUE)
+               ? ESP_OK
+               : ESP_ERR_TIMEOUT;
+}
 
 /* ============================ 状态机 ============================ */
 

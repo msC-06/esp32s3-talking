@@ -76,6 +76,16 @@ void net_set_auto_reconnect(bool enable);
  */
 esp_err_t net_set_power_save(bool enable);
 
+/**
+ * @brief  标记“正在收发大流量”（上传音频 / LLM 请求 / 对时），期间关闭 WiFi 省电
+ *
+ * @note   成对调用，内部引用计数，可嵌套；计数归零后自动回到基础省电档。
+ *         MIN/MAX_MODEM 下 AP 会缓冲下行帧到 DTIM，手机热点容易丢帧，
+ *         导致上行发送缓冲区长时间排不出去（Poll timeout）。大流量时关掉能根治。
+ */
+esp_err_t net_ps_busy_begin(void);
+esp_err_t net_ps_busy_end(void);
+
 /* ============================ 扫描 ============================ */
 
 /**

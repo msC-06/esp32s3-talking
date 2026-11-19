@@ -4,12 +4,14 @@
  */
 
 #include <string.h>
+#include <stdlib.h>                 /* free() */
 
 #include "app_chat_history.h"
 #include "app_config.h"
 #include "app_gb2312.h"
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"          /* heap_caps_malloc / MALLOC_CAP_SPIRAM */
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -30,7 +32,7 @@ static void history_drop(int index)
         return;
     }
     if (s_msgs[index].content != NULL) {
-        vPortFree(s_msgs[index].content);
+        free(s_msgs[index].content);        /* 可能是 PSRAM（heap_caps_malloc）或内部堆（回退） */
         s_msgs[index].content = NULL;
     }
     for (int i = index; i < s_count - 1; i++) {
@@ -63,7 +65,7 @@ void app_chat_history_clear(void)
     }
     for (int i = 0; i < s_count; i++) {
         if (s_msgs[i].content != NULL) {
-            vPortFree(s_msgs[i].content);
+            free(s_msgs[i].content);        /* 与分配侧保持一致，PSRAM/内部堆都能放 */
         }
     }
     memset(s_msgs, 0, sizeof(s_msgs));
@@ -99,7 +101,9 @@ esp_err_t app_chat_history_add(const char *role, const char *content)
         }
     }
 
-    /* 2. 分配并拷贝文本（小对象，用 pvPortMalloc 走内部 RAM） */
+    /* 2. 分配并拷贝文本。
+     *    历史正文是长期驻留量（20 条 × 1KB），只在组请求体时读一次，
+     *    放 PSRAM 无性能代价，却能把内部堆让给 TLS/队列/任务栈。 */
     size_t len = strlen(content);
     if (len >= APP_CHAT_HISTORY_MSG_MAX) {
         len = APP_CHAT_HISTORY_MSG_MAX - 1;
@@ -112,7 +116,10 @@ esp_err_t app_chat_history_add(const char *role, const char *content)
         ESP_LOGW(TAG, "消息过长，截断到 %d 字节（按字符边界）", (int)len);
     }
 
-    char *copy = (char *)pvPortMalloc(len + 1);
+    char *copy = (char *)heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (copy == NULL) {
+        copy = (char *)pvPortMalloc(len + 1);   /* PSRAM 异常时才退回内部堆 */
+    }
     if (copy == NULL) {
         xSemaphoreGive(s_lock);
         ESP_LOGE(TAG, "历史消息内存分配失败");

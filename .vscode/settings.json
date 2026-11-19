@@ -35,5 +35,6 @@
   },
   "idf.portWin": "COM14",
   "idf.flashType": "UART",
-  "idf.port": "COM14"
+  "idf.port": "COM22",
+  "C_Cpp.default.compilerPath": "C:/Espressif/tools/xtensa-esp-elf/esp-14.2.0_20260121/xtensa-esp-elf/bin/xtensa-esp32s3-elf-g++.exe"
 }

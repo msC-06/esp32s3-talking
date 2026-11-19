@@ -7,3 +7,15 @@ factory,  app,  factory, ,        8M
 # 代码里用 esp_partition_find_first(DATA, 0x40, "fontbin") 查找
 fontbin,  data, 0x40,    ,        256K
 storage,  data, spiffs,  ,        3M
+# ---------------------------------------------------------------------------
+# 语音播报素材分区（SubType 0x41，又一个自定义 data 子类型）
+#
+# 内容：1150 个常用汉字的语音素材 + 0-9 + A-Z，由 tools/voice/gen_voice.py 生成
+#       （16kHz / IMA ADPCM 4bit，约 2.75KB 一个字，合计约 3.2MB）
+# 用法：app 层用 esp_partition_find_first(DATA, 0x41, "voice") 查找，按索引读块
+# 烧写：素材**不随 idf.py flash 走**，要单独烧一次：
+#           python tools/voice/flash_voice.py
+# 为什么放在分区里而不是编进 app：3.2MB 常量会被 CONFIG_SPIRAM_RODATA
+#       整个搬进 PSRAM（白占 3.2MB + 拖慢开机），分区读则是按需读块，零 RAM 成本。
+# ---------------------------------------------------------------------------
+voice,    data, 0x41,    ,        3584K

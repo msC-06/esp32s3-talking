@@ -17,6 +17,7 @@
 #include "app_gb2312.h"             /* app_utf8_char_bytes：拼接时按字符边界截断 */
 
 #include "esp_log.h"
+#include "esp_attr.h"               /* EXT_RAM_BSS_ATTR */
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -118,7 +119,7 @@ static size_t ws_append(char *out_buf, size_t out_size, size_t used,
 static void ws_dump_resp(const ws_resp_t *resp)
 {
     /** 打印用静态缓冲（1KB，不占网络任务那 8KB 栈） */
-    static char s_head[1024];
+    EXT_RAM_BSS_ATTR static char s_head[1024];
 
     if (resp == NULL || resp->len == 0) {
         ESP_LOGE(TAG, "响应体为空（overflow=%d）", resp ? (int)resp->overflow : -1);

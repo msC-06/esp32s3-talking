@@ -29,6 +29,10 @@ esp32_s3_szp.h
 *.tmp
 verify_hzk.bin
 
+# 语音素材：由 tools/voice/gen_voice.py 生成（约 3.5MB），换机器重新生成即可
+voice/voice.bin
+voice/verify/
+
 # 环境相关
 .env
 
@@ -40,3 +44,6 @@ verify_hzk.bin
 # ============================================================
 app_config_secret.h
 **/app_config_secret.h
+
+# 语音素材生成的断点缓存（几百 KB，可随时重建）
+tools/voice/.cache/

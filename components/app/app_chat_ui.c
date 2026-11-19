@@ -38,12 +38,14 @@
 #include "app_power.h"              /* 设置页：休眠超时的读写 + 活动通知 */
 #include "app_settings.h"           /* 设置页：亮度读写/持久化 */
 #include "app_time.h"               /* 待机时在状态行后面挂一个 HH:MM */
+#include "app_tts.h"                /* 设置页：语音播报开关 */
 #include "app_wifi.h"               /* WiFi 连没连：决定“WiFi未连接”提示弹窗要不要自动收起 */
 #include "app_wifi_ui.h"            /* WiFi 文字按钮点开“附近 WiFi”弹窗 */
 
 #include "my_drivers/lcd.h"
 
 #include "esp_log.h"
+#include "esp_attr.h"               /* EXT_RAM_BSS_ATTR */
 #include "esp_lvgl_port.h"
 
 static const char *TAG = "APP_UI";
@@ -88,18 +90,20 @@ static app_state_t      s_ind_state   = (app_state_t)-1;
  * @note  放静态区（不放栈上）：LVGL 任务栈只有 7KB，1KB 的局部数组容易被挤爆；
  *        本模块只在 LVGL 线程里被调用，用静态缓冲是安全的。
  */
-static char             s_bubble_text[APP_CHAT_BUBBLE_TEXT_MAX];
+EXT_RAM_BSS_ATTR static char s_bubble_text[APP_CHAT_BUBBLE_TEXT_MAX];
 
 /**
  * 从 chat_msg_queue 取消息用的缓冲
  * @note  同样必须放静态区：chat_msg_t 有 1KB+，而本回调是在 LVGL 任务里跑的，
  *        上面还压着 lv_timer_handler 的一串调用，放局部变量容易爆栈。
  */
-static chat_msg_t       s_rx_msg;
+EXT_RAM_BSS_ATTR static chat_msg_t s_rx_msg;
 
 /* ---------------- 打字机状态 ---------------- */
 
-static char      s_type_target[APP_CHAT_BUBBLE_TEXT_MAX];  /*!< 目标全文（UTF-8） */
+EXT_RAM_BSS_ATTR static char s_type_target[APP_CHAT_BUBBLE_TEXT_MAX];  /*!< 目标全文（UTF-8） */
+/** label 实际持有的显示缓冲：内容 = s_type_target 的前缀，末尾恒为 '\0' */
+EXT_RAM_BSS_ATTR static char s_type_display[APP_CHAT_BUBBLE_TEXT_MAX];
 static size_t    s_type_len      = 0;   /*!< 目标文本字节数 */
 static size_t    s_type_shown    = 0;   /*!< 已显示字节数（永远落在字符边界上） */
 static lv_obj_t *s_type_label    = NULL;/*!< 正在打字的气泡里的 label */
@@ -255,6 +259,11 @@ static void ui_type_begin(void)
     if (s_type_active) {
         return;
     }
+    /* 防御：上一条若因异常没走 ui_type_finish，先固化它的文本，
+     * 避免它 label 里的静态指针被本轮复用 s_type_display 改写 */
+    if (s_type_label != NULL) {
+        lv_label_set_text(s_type_label, s_type_display);
+    }
     s_type_len        = 0;
     s_type_shown      = 0;
     s_type_target[0]  = '\0';
@@ -312,8 +321,9 @@ static void ui_type_push(const char *text)
 /**
  * @brief  把“当前已显示的部分”刷到 label 上，并滚到底部
  *
- * @note   做法：临时在 s_type_shown 处截断字符串（lv_label_set_text 会复制一份），
- *         刷完再恢复——于是每次只显示前缀，天然就是“逐字追加”。
+ * @note   做法：把 s_type_target 的前 s_type_shown 字节拷进独立的 s_type_display
+ *         并补 '\0'，再用 lv_label_set_text_static 让 label 直接持有该静态缓冲，
+ *         于是每次只显示前缀，天然就是“逐字追加”，且打字期间 LVGL 池零分配。
  */
 static void ui_type_render(void)
 {
@@ -321,13 +331,16 @@ static void ui_type_render(void)
         return;
     }
 
-    char save = s_type_target[s_type_shown];
-    s_type_target[s_type_shown] = '\0';
-    lv_label_set_text(s_type_label, s_type_target);
-    s_type_target[s_type_shown] = save;
+    size_t n = s_type_shown;
+    if (n >= sizeof(s_type_display)) {
+        n = sizeof(s_type_display) - 1;
+    }
+    memcpy(s_type_display, s_type_target, n);
+    s_type_display[n] = '\0';
+    lv_label_set_text_static(s_type_label, s_type_display);
 
     /* 文字长到需要换行时切换一次排版（只切一次，避免每帧抖动） */
-    if (!s_type_wrapped && app_text_display_width(s_type_target) > APP_CHAT_BUBBLE_MAX_W) {
+    if (!s_type_wrapped && app_text_display_width(s_type_display) > APP_CHAT_BUBBLE_MAX_W) {
         lv_label_set_long_mode(s_type_label, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_width(s_type_label, APP_CHAT_BUBBLE_MAX_W);
         s_type_wrapped = true;
@@ -363,6 +376,12 @@ static void ui_type_finish(void)
         s_type_shown = s_type_len;
         ui_type_ensure_bubble();
         ui_type_render();
+    }
+
+    /* 关键：把 label 的静态指针换成 LVGL 池里的独立副本，
+     * 否则下一条消息复用 s_type_display 时会改写本条已显示完的气泡 */
+    if (s_type_label != NULL) {
+        lv_label_set_text(s_type_label, s_type_display);
     }
 
     s_type_active = false;
@@ -757,6 +776,11 @@ static lv_obj_t *s_set_imu_btn[3]   = { NULL, NULL, NULL };
 /** 设置页里的亮度滑条 / 百分比文字 */
 static lv_obj_t *s_set_bk_slider    = NULL;
 static lv_obj_t *s_set_bk_value_lbl = NULL;
+/** 设置页里的音量滑条 / 百分比文字（和亮度同一套控件、同一套回调逻辑） */
+static lv_obj_t *s_set_vol_slider    = NULL;
+static lv_obj_t *s_set_vol_value_lbl = NULL;
+/** 设置页里的“语音播报”开关 */
+static lv_obj_t *s_set_tts_switch   = NULL;
 
 /**
  * @brief  刷新“亮度 xx%”文字
@@ -769,6 +793,66 @@ static void ui_set_update_brightness_label(int value)
     char buf[32];
     snprintf(buf, sizeof(buf), "%d%%", value);
     lv_label_set_text(s_set_bk_value_lbl, buf);
+}
+
+/**
+ * @brief  刷新“音量 xx%”文字
+ *
+ * @note   和亮度分开两个函数，是为了将来某一侧要换显示格式（比如音量显示“静音”）
+ *         时不用动另一个。
+ */
+static void ui_set_update_volume_label(int value)
+{
+    if (s_set_vol_value_lbl == NULL) {
+        return;
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d%%", value);
+    lv_label_set_text(s_set_vol_value_lbl, buf);
+}
+
+/**
+ * @brief  建一组“左侧标题 + 右侧百分比 + 下方滑条”（亮度和音量共用）
+ *
+ * @param  y        标题所在的行 y 坐标
+ * @param  title    标题文字（“屏幕亮度”“音量”）
+ * @param  out_sl   [out] 滑条对象，供进页面时同步当前值
+ * @param  out_val  [out] 百分比标签对象
+ * @param  cb       滑条回调（VALUE_CHANGED 与 RELEASED 都会调它）
+ *
+ * @note   两个设置**长得一模一样**就是因为走的是同一个函数：
+ *         高度、配色、边距、范围（0~100）都只有一个来源，不会出现“亮度滑条 16 高、
+ *         音量滑条 14 高”这种走样。整块占 34px（16 标题 + 2 间隙 + 16 滑条）。
+ */
+static void ui_set_build_slider_block(int y, const char *title,
+                                      lv_obj_t **out_sl, lv_obj_t **out_val,
+                                      lv_event_cb_t cb)
+{
+    lv_obj_t *lbl = lv_label_create(s_set_scr);
+    lv_label_set_text(lbl, title);
+    if (s_font != NULL) {
+        lv_obj_set_style_text_font(lbl, s_font, LV_PART_MAIN);
+    }
+    lv_obj_set_style_text_color(lbl, lv_color_hex(APP_COLOR_TEXT), LV_PART_MAIN);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 12, y);
+
+    lv_obj_t *val = lv_label_create(s_set_scr);
+    if (s_font != NULL) {
+        lv_obj_set_style_text_font(val, s_font, LV_PART_MAIN);
+    }
+    lv_obj_set_style_text_color(val, lv_color_hex(APP_COLOR_WARN), LV_PART_MAIN);
+    lv_obj_align(val, LV_ALIGN_TOP_RIGHT, -12, y);
+
+    lv_obj_t *sl = lv_slider_create(s_set_scr);
+    lv_obj_set_width(sl, LV_PCT(92));
+    lv_obj_set_height(sl, 16);
+    lv_slider_set_range(sl, 0, 100);
+    lv_obj_align(sl, LV_ALIGN_TOP_MID, 0, y + 18);
+    lv_obj_add_event_cb(sl, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(sl, cb, LV_EVENT_RELEASED, NULL);
+
+    if (out_sl)  { *out_sl  = sl;  }
+    if (out_val) { *out_val = val; }
 }
 
 /**
@@ -832,6 +916,31 @@ static void ui_set_brightness_cb(lv_event_t *e)
 }
 
 /**
+ * @brief  音量滑条：拖动时实时生效（不写 NVS），松手才存盘
+ *
+ * @note   与 ui_set_brightness_cb 完全对称：同一个拖动过程会连发几十次
+ *         VALUE_CHANGED，每次都写 NVS 会把 flash 写坏（NVS 一页擦写寿命有限），
+ *         所以只有 RELEASED 那一次才 persist=true。
+ */
+static void ui_set_volume_cb(lv_event_t *e)
+{
+    lv_obj_t *slider = lv_event_get_target(e);
+    int       value  = (int)lv_slider_get_value(slider);
+
+    app_settings_set_volume(value, false);          /* persist = false：只生效 */
+    ui_set_update_volume_label(value);
+
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        esp_err_t err = app_settings_set_volume(value, true);
+        if (err != ESP_OK) {
+            app_bus_post_chatf(CHAT_MSG_ERROR, "音量已生效，但保存失败(%s)",
+                               esp_err_to_name(err));
+        }
+        ESP_LOGI(TAG, "音量设置为 %d%%", value);
+    }
+}
+
+/**
  * @brief  休眠时间选项被点击：保存并刷新高亮
  */
 static void ui_set_sleep_cb(lv_event_t *e)
@@ -870,6 +979,45 @@ static void ui_set_imu_cb(lv_event_t *e)
 }
 
 /**
+ * @brief  按当前生效值刷新“语音播报”开关的位置（开/关）
+ *
+ * @note   用 lv_obj_add_state/remove_state 改状态**不会**触发 VALUE_CHANGED，
+ *         所以不会反过来再调一次回调，不存在递归。
+ */
+static void ui_set_refresh_tts_switch(void)
+{
+    if (s_set_tts_switch == NULL) {
+        return;
+    }
+    if (app_tts_is_enabled()) {
+        lv_obj_add_state(s_set_tts_switch, LV_STATE_CHECKED);
+    } else {
+        lv_obj_remove_state(s_set_tts_switch, LV_STATE_CHECKED);
+    }
+}
+
+/**
+ * @brief  语音播报开关被拨动：立刻生效 + 存 NVS
+ *
+ * @note   立刻生效很重要：关掉的瞬间正在念的那句也要停下来（app_tts_set_enabled 里做的），
+ *         否则用户拨到“关”之后还得听它把这条回复念完，会以为开关坏了。
+ */
+static void ui_set_tts_cb(lv_event_t *e)
+{
+    lv_obj_t *sw = lv_event_get_target(e);
+    bool      on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+
+    app_tts_set_enabled(on);                        /* 先让行为生效 */
+    esp_err_t err = app_settings_set_tts_enabled(on);   /* 再持久化 */
+
+    if (err != ESP_OK) {
+        app_bus_post_chatf(CHAT_MSG_ERROR, "播报已%s，但保存失败(%s)",
+                           on ? "开启" : "关闭", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "语音播报开关 -> %s", on ? "开" : "关");
+}
+
+/**
  * @brief  左上角【返回】：回到聊天主界面
  */
 static void ui_set_back_cb(lv_event_t *e)
@@ -887,9 +1035,9 @@ static void ui_set_back_cb(lv_event_t *e)
 /**
  * @brief  创建设置二级页（只建一次，之后反复复用）
  *
- * 布局：顶部一条（左【返回】、中“设置”），下面是
- *       “进入休眠的时间” 30 秒 / 1 分钟 / 永不 三个并排按钮，
- *       再下面是“屏幕亮度” 滑条 + 百分比。
+ * 布局（从上到下）：顶部条（左【返回】、中“设置”），然后
+ *       语音播报开关 → 进入休眠的时间（30 秒/1 分钟/永不）→
+ *       IMU 唤醒阈值（弱/中/强）→ 屏幕亮度滑条 → 音量滑条 → 底部小字。
  */
 static void ui_set_build(void)
 {
@@ -934,17 +1082,43 @@ static void ui_set_build(void)
     lv_obj_set_style_text_color(title, lv_color_hex(APP_COLOR_TEXT), LV_PART_MAIN);
     lv_obj_align(title, LV_ALIGN_CENTER, 0, 0);
 
+    /* ---------- 语音播报开关 ----------
+     * 纵向排布（屏高 240、顶栏 26，可用区 26..240）—— 现在是 5 组控件，
+     * 比只有 4 组时更挤，所以每行又压了 2~4px，全部按 t=16 像素字体算：
+     *   28..44   “语音播报”标题              + 右侧开关（26..50，44×24）
+     *   52..68   “进入休眠的时间”标题
+     *   70..96   30 秒 / 1 分钟 / 永不 三个按钮（26 高）
+     *   98..114  “IMU 唤醒阈值”标题
+     *   116..142 弱 / 中 / 强 三个按钮（26 高）
+     *   144..178 “屏幕亮度”标题 + 百分比 + 滑条（16 高）
+     *   180..214 “音量”标题    + 百分比 + 滑条（16 高）
+     *   216..232 底部小字说明
+     * 合计到 232，屏幕 240，留 8px 余量。
+     * 亮度和音量两块**用同一个函数**建（ui_set_build_slider_block），
+     * 所以外观与交互必然一致，以后加第三个滑条也只要一行。 */
+    int y = APP_CHAT_TOPBAR_H + 2;
+
+    lv_obj_t *lbl_tts = lv_label_create(s_set_scr);
+    lv_label_set_text(lbl_tts, "语音播报");
+    if (s_font != NULL) {
+        lv_obj_set_style_text_font(lbl_tts, s_font, LV_PART_MAIN);
+    }
+    lv_obj_set_style_text_color(lbl_tts, lv_color_hex(APP_COLOR_TEXT), LV_PART_MAIN);
+    lv_obj_align(lbl_tts, LV_ALIGN_TOP_LEFT, 12, y);
+
+    s_set_tts_switch = lv_switch_create(s_set_scr);
+    lv_obj_set_size(s_set_tts_switch, 44, 24);
+    lv_obj_align(s_set_tts_switch, LV_ALIGN_TOP_RIGHT, -12, y - 2);
+    /* 关：深色轨道；开：绿色轨道 + 白滑块（深色主题下也一眼能看出状态） */
+    lv_obj_set_style_bg_color(s_set_tts_switch, lv_color_hex(APP_COLOR_PANEL), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_set_tts_switch, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_set_tts_switch, lv_color_hex(APP_COLOR_OK),
+                              LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(s_set_tts_switch, lv_color_hex(0xFFFFFF), LV_PART_KNOB);
+    lv_obj_add_event_cb(s_set_tts_switch, ui_set_tts_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
     /* ---------- 进入休眠的时间 ---------- */
-    /* 纵向排布（屏高 240、顶栏 26）：三组控件各占一个“标题 + 一行”，
-     * 行高压到 30~38，保证 3 组都在屏内且不重叠：
-     *   34..50   “进入休眠的时间”标题
-     *   52..90   30 秒 / 1 分钟 / 永不 三个按钮
-     *   96..112  “IMU 唤醒阈值”标题
-     *   114..152 弱 / 中 / 强 三个按钮
-     *   160..176 “屏幕亮度”标题
-     *   182..200 亮度滑条
-     *   206..222 底部小字说明 */
-    int y = APP_CHAT_TOPBAR_H + 8;
+    y += 24;
 
     lv_obj_t *lbl_sleep = lv_label_create(s_set_scr);
     lv_label_set_text(lbl_sleep, "进入休眠的时间");
@@ -955,7 +1129,7 @@ static void ui_set_build(void)
     lv_obj_align(lbl_sleep, LV_ALIGN_TOP_LEFT, 12, y);
 
     lv_obj_t *row = lv_obj_create(s_set_scr);
-    lv_obj_set_size(row, LV_PCT(100), 38);
+    lv_obj_set_size(row, LV_PCT(100), 26);
     lv_obj_align(row, LV_ALIGN_TOP_MID, 0, y + 18);
     lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(row, 0, LV_PART_MAIN);
@@ -969,7 +1143,7 @@ static void ui_set_build(void)
 
     for (int i = 0; i < 3; i++) {
         lv_obj_t *btn = lv_button_create(row);
-        lv_obj_set_size(btn, 88, 30);
+        lv_obj_set_size(btn, 88, 26);
         lv_obj_set_style_radius(btn, 6, LV_PART_MAIN);
         lv_obj_set_style_border_width(btn, 1, LV_PART_MAIN);
         lv_obj_set_style_border_color(btn, lv_color_hex(APP_COLOR_WARN), LV_PART_MAIN);
@@ -989,7 +1163,7 @@ static void ui_set_build(void)
     }
 
     /* ---------- IMU 唤醒阈值（弱 / 中 / 强，只影响 IMU，触摸不受影响） ---------- */
-    y += 62;
+    y += 46;
 
     lv_obj_t *lbl_imu = lv_label_create(s_set_scr);
     lv_label_set_text(lbl_imu, "IMU 唤醒阈值");
@@ -1000,7 +1174,7 @@ static void ui_set_build(void)
     lv_obj_align(lbl_imu, LV_ALIGN_TOP_LEFT, 12, y);
 
     lv_obj_t *imu_row = lv_obj_create(s_set_scr);
-    lv_obj_set_size(imu_row, LV_PCT(100), 38);
+    lv_obj_set_size(imu_row, LV_PCT(100), 26);
     lv_obj_align(imu_row, LV_ALIGN_TOP_MID, 0, y + 18);
     lv_obj_set_style_bg_opa(imu_row, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(imu_row, 0, LV_PART_MAIN);
@@ -1015,7 +1189,7 @@ static void ui_set_build(void)
 
     for (int i = 0; i < 3; i++) {
         lv_obj_t *btn = lv_button_create(imu_row);
-        lv_obj_set_size(btn, 88, 30);
+        lv_obj_set_size(btn, 88, 26);
         lv_obj_set_style_radius(btn, 6, LV_PART_MAIN);
         lv_obj_set_style_border_width(btn, 1, LV_PART_MAIN);
         lv_obj_set_style_border_color(btn, lv_color_hex(APP_COLOR_WARN), LV_PART_MAIN);
@@ -1034,43 +1208,32 @@ static void ui_set_build(void)
         s_set_imu_btn[i] = btn;
     }
 
-    /* ---------- 屏幕亮度 ---------- */
-    y += 64;
+    /* ---------- 屏幕亮度（拖动实时生效，松手存盘） ---------- */
+    y += 46;
 
-    lv_obj_t *lbl_bk = lv_label_create(s_set_scr);
-    lv_label_set_text(lbl_bk, "屏幕亮度");
-    if (s_font != NULL) {
-        lv_obj_set_style_text_font(lbl_bk, s_font, LV_PART_MAIN);
-    }
-    lv_obj_set_style_text_color(lbl_bk, lv_color_hex(APP_COLOR_TEXT), LV_PART_MAIN);
-    lv_obj_align(lbl_bk, LV_ALIGN_TOP_LEFT, 12, y);
+    ui_set_build_slider_block(y, "屏幕亮度",
+                              &s_set_bk_slider, &s_set_bk_value_lbl,
+                              ui_set_brightness_cb);
 
-    s_set_bk_value_lbl = lv_label_create(s_set_scr);
-    if (s_font != NULL) {
-        lv_obj_set_style_text_font(s_set_bk_value_lbl, s_font, LV_PART_MAIN);
-    }
-    lv_obj_set_style_text_color(s_set_bk_value_lbl, lv_color_hex(APP_COLOR_WARN), LV_PART_MAIN);
-    lv_obj_align(s_set_bk_value_lbl, LV_ALIGN_TOP_RIGHT, -12, y);
+    /* ---------- 音量（和亮度一模一样的一组，只是末尾的回调不同） ---------- */
+    y += 36;
 
-    s_set_bk_slider = lv_slider_create(s_set_scr);
-    lv_obj_set_width(s_set_bk_slider, LV_PCT(92));
-    lv_obj_set_height(s_set_bk_slider, 18);
-    lv_slider_set_range(s_set_bk_slider, 0, 100);
-    lv_obj_align(s_set_bk_slider, LV_ALIGN_TOP_MID, 0, y + 22);
-    lv_obj_add_event_cb(s_set_bk_slider, ui_set_brightness_cb, LV_EVENT_VALUE_CHANGED, NULL);
-    lv_obj_add_event_cb(s_set_bk_slider, ui_set_brightness_cb, LV_EVENT_RELEASED, NULL);
+    ui_set_build_slider_block(y, "音量",
+                              &s_set_vol_slider, &s_set_vol_value_lbl,
+                              ui_set_volume_cb);
 
-    /* ---------- 底部一行小字说明（单行，240 高屏也放得下：206..225） ---------- */
+    /* ---------- 底部一行小字说明（单行，216..232） ---------- */
     lv_obj_t *hint = lv_label_create(s_set_scr);
     lv_label_set_text(hint, "弱=轻碰就醒，强=需要明显晃动");
     if (s_font != NULL) {
         lv_obj_set_style_text_font(hint, s_font, LV_PART_MAIN);
     }
     lv_obj_set_style_text_color(hint, lv_color_hex(0x8A9BA8), LV_PART_MAIN);
-    lv_obj_align(hint, LV_ALIGN_TOP_LEFT, 12, y + 46);
+    lv_obj_align(hint, LV_ALIGN_TOP_LEFT, 12, y + 36);
 
     ui_set_refresh_sleep_buttons();
     ui_set_refresh_imu_buttons();
+    ui_set_refresh_tts_switch();
 }
 
 /**
@@ -1088,12 +1251,19 @@ static void ui_settings_open(void)
     /* 每次进来都按“当前生效值”同步一遍，避免显示旧值 */
     ui_set_refresh_sleep_buttons();
     ui_set_refresh_imu_buttons();
+    ui_set_refresh_tts_switch();
 
     int bk = app_settings_get_backlight();
     if (s_set_bk_slider != NULL) {
         lv_slider_set_value(s_set_bk_slider, bk, LV_ANIM_OFF);
     }
     ui_set_update_brightness_label(bk);
+
+    int vol = app_settings_get_volume();
+    if (s_set_vol_slider != NULL) {
+        lv_slider_set_value(s_set_vol_slider, vol, LV_ANIM_OFF);
+    }
+    ui_set_update_volume_label(vol);
 
     lv_screen_load(s_set_scr);
 
@@ -1102,9 +1272,10 @@ static void ui_settings_open(void)
     app_bus_set_ui_page(true);
     app_power_notify_activity();
 
-    ESP_LOGI(TAG, "打开设置页（休眠超时 %u ms，IMU 灵敏度 %u，亮度 %d%%）",
+    ESP_LOGI(TAG, "打开设置页（休眠超时 %u ms，IMU 灵敏度 %u，亮度 %d%%，音量 %d%%，语音播报 %s）",
              (unsigned)app_power_get_timeout_ms(),
-             (unsigned)app_power_get_imu_sensitivity(), bk);
+             (unsigned)app_power_get_imu_sensitivity(), bk, vol,
+             app_tts_is_enabled() ? "开" : "关");
 }
 
 /**

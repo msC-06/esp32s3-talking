@@ -12,6 +12,7 @@
  *   llm_result_queue  LLM 回复结果    app_net_task           -> app_key_task
  *   chat_msg_queue    聊天/状态消息   任意任务               -> app_chat_ui(LVGL 定时器)
  *   ui_event_queue    界面回报事件     app_chat_ui            -> app_key_task
+ *   tts_msg_queue     语音播报消息     app_net(生产者)        -> app_tts_task(消费者)
  *
  * 线程安全：本模块所有投递接口都可以在任意任务/定时器回调里调用。
  *
@@ -68,6 +69,39 @@ typedef struct {
     bool               discard; /*!< STOP 时是否丢弃数据（录音太短时用） */
 } app_audio_cmd_t;
 
+/* ============================ 语音播报消息 ============================ */
+
+/**
+ * 语音播报消息（生产者 app_net -> 消费者 app_tts_task）
+ *
+ * 为什么要过队列、要“翻译”成消息：
+ *   大模型的回复是**任意文本**，而本机只有一份**按字**录好的语音素材库
+ *   （1150 个常用字 + 0-9 + A-Z，见 tools/voice/）。所以播放前必须先做筛选：
+ *
+ *     常用汉字  -> APP_TTS_MSG_CHAR （放这个字的素材）
+ *     标点符号  -> APP_TTS_MSG_PAUSE（一段静音，充当句读停顿）
+ *     生僻字    -> APP_TTS_MSG_PAUSE（素材库里没有，用短停顿占位，别让句子断掉）
+ *     Markdown  -> 直接丢弃（星号/反引号念出来毫无意义）
+ *
+ * 生产者负责上述判断，消费者只按消息放音/停顿 ——
+ * 规则集中在一处，播报任务本身简单、可预测、好调试。
+ *
+ * 结构固定 8 字节：队列 64 条只占 512 字节内部 RAM。
+ */
+typedef enum {
+    APP_TTS_MSG_CHAR = 0,       /*!< 播一个字的素材（cp 是 Unicode 码点） */
+    APP_TTS_MSG_PAUSE,          /*!< 停顿 ms 毫秒 */
+    APP_TTS_MSG_END,            /*!< 本轮结束：播完前面的就收尾（关功放） */
+} app_tts_msg_type_t;
+
+/** 语音播报消息体（8 字节） */
+typedef struct {
+    uint8_t  type;              /*!< app_tts_msg_type_t */
+    uint8_t  reserved;          /*!< 对齐用 */
+    uint16_t ms;                /*!< PAUSE 的时长（毫秒） */
+    uint32_t cp;                /*!< CHAR 的 Unicode 码点 */
+} app_tts_msg_t;
+
 /** 录音数据（音频任务 -> 网络任务） */
 typedef struct {
     int16_t *pcm;               /*!< PCM 首地址（PSRAM，由网络任务用完即止） */
@@ -122,6 +156,7 @@ QueueHandle_t app_bus_asr_queue(void);      /*!< ASR 结果 */
 QueueHandle_t app_bus_llm_queue(void);      /*!< LLM 结果 */
 QueueHandle_t app_bus_chat_queue(void);     /*!< 聊天消息 */
 QueueHandle_t app_bus_ui_queue(void);       /*!< 界面回报事件（app_key_task 收） */
+QueueHandle_t app_bus_tts_queue(void);      /*!< 语音播报消息（app_tts_task 收） */
 
 /* ============================ 状态机 ============================ */
 
@@ -203,6 +238,19 @@ esp_err_t app_bus_post_chatf(chat_msg_type_t type, const char *fmt, ...) __attri
 
 /** 通知状态机：界面已经把上一条 AI 回复显示完（app_chat_ui 内部调用） */
 esp_err_t app_bus_post_typing_done(void);
+
+/**
+ * @brief  投递一条语音播报消息
+ *
+ * @param  msg         消息（8 字节，调用方可以放栈上）
+ * @param  timeout_ms  队列满时最多等多久（0 = 不等，直接失败）
+ * @return ESP_OK 已入队；ESP_ERR_TIMEOUT 队列满；ESP_ERR_INVALID_STATE 队列没建
+ *
+ * @note   只有网络任务（生产者）会调它。默认给 0：宁可丢一条停顿，
+ *         也不要把 LLM 的 SSE 收包卡住 —— 语音播报是“锦上添花”，
+ *         不能反噬主流程。
+ */
+esp_err_t app_bus_post_tts(const app_tts_msg_t *msg, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

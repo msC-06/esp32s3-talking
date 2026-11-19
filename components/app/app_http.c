@@ -11,6 +11,7 @@
 
 #include "cJSON.h"
 #include "esp_log.h"
+#include "esp_attr.h"       /* EXT_RAM_BSS_ATTR */
 
 static const char *TAG = "APP_HTTP";
 
@@ -21,7 +22,7 @@ static const char *TAG = "APP_HTTP";
  * @note  SSE 只有 app_llm 一个使用者，而且都在网络任务里串行执行，
  *        所以静态缓冲是安全的（也避免在任务栈上占 1KB）。
  */
-static char   s_sse_line[APP_HTTP_SSE_LINE_MAX];
+EXT_RAM_BSS_ATTR static char s_sse_line[APP_HTTP_SSE_LINE_MAX];
 static size_t s_sse_len  = 0;
 static bool   s_sse_drop = false;   /*!< 当前行太长，丢弃到下一个换行 */
 

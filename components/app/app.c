@@ -18,6 +18,7 @@
 #include "app_power.h"
 #include "app_settings.h"
 #include "app_time.h"
+#include "app_tts.h"
 
 #include "my_drivers/lcd.h"
 #include "my_drivers/audio/audio.h"
@@ -29,6 +30,7 @@
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"     /* xTaskCreatePinnedToCoreWithCaps */
 
 static const char *TAG = "APP";
 
@@ -42,16 +44,22 @@ static const char *TAG = "APP";
  * @param  stack 栈大小（字节）
  * @param  prio  优先级
  * @param  core  绑定的核心（0 = 网络核，1 = 应用核）
+ * @param  caps  栈内存能力（0 = 内部 RAM；MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT = PSRAM）
  */
 static esp_err_t create_task(TaskFunction_t fn, const char *name,
-                             uint32_t stack, UBaseType_t prio, BaseType_t core)
+                             uint32_t stack, UBaseType_t prio, BaseType_t core,
+                             UBaseType_t caps)
 {
-    if (xTaskCreatePinnedToCore(fn, name, stack, NULL, prio, NULL, core) != pdPASS) {
+    BaseType_t ok = (caps != 0)
+        ? xTaskCreatePinnedToCoreWithCaps(fn, name, stack, NULL, prio, NULL, core, caps)
+        : xTaskCreatePinnedToCore(fn, name, stack, NULL, prio, NULL, core);
+    if (ok != pdPASS) {
         ESP_LOGE(TAG, "任务 %s 创建失败（内存不足？）", name);
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "任务 %-9s 已创建 -> Core %d，优先级 %d，栈 %u 字节",
-             name, (int)core, (int)prio, (unsigned)stack);
+    ESP_LOGI(TAG, "任务 %-9s 已创建 -> Core %d，优先级 %d，栈 %u 字节（%s）",
+             name, (int)core, (int)prio, (unsigned)stack,
+             caps ? "PSRAM" : "内部 RAM");
     return ESP_OK;
 }
 
@@ -156,6 +164,23 @@ esp_err_t app_start(void)
         app_bus_post_chat(CHAT_MSG_ERROR, "录音器初始化失败");
     }
 
+    /* 音量：NVS 里的值在 app_settings_init() 就读出来了，但那时 ES8311 还没打开，
+     * 设不了 DAC 增益；所以必须等 audio_init() 成功后在这里补上这一步
+     * （与语音播报开关一样：先读设置，等硬件就绪再应用）。 */
+    if (err == ESP_OK) {
+        app_settings_apply_volume();
+    }
+
+    /* ---------- 4.5 语音播报：打开素材分区 + 读索引 + 读用户开关（任务在下面一起建） ----------
+     * 只是“准备好”，不建任务也不出声；真正播报发生在收到大模型回复时。
+     * 内部 RAM 增量：静态 6.5KB（ADPCM 块 + PCM + 立体声缓冲）+ 任务栈 4KB，
+     * 素材本身 3.2MB 在 Flash 分区里、播放时才按块读，详见 app_tts.c 文件头。 */
+#if APP_TTS_ENABLE
+    if (app_tts_init() != ESP_OK) {
+        ESP_LOGW(TAG, "语音播报初始化失败（不影响文字对话）");
+    }
+#endif
+
     /* ---------- 5. 按键（GPIO0 + esp_timer 20ms 消抖） ---------- */
     err = app_key_init();
     if (err != ESP_OK) {
@@ -189,28 +214,38 @@ esp_err_t app_start(void)
     /* ---------- 7. 创建四个任务（双核绑定） ---------- */
     esp_err_t task_err = ESP_OK;
 
-#define APP_CREATE_TASK(fn, name, stack, prio, core)                          \
+#define APP_CREATE_TASK(fn, name, stack, prio, core, caps)                     \
     do {                                                                      \
-        if (create_task((fn), (name), (stack), (prio), (core)) != ESP_OK) {   \
+        if (create_task((fn), (name), (stack), (prio), (core), (caps)) != ESP_OK) { \
             task_err = ESP_FAIL;                                              \
         }                                                                     \
     } while (0)
 
     /* Core 0（网络核）：WiFi 事件循环 + 网络请求（ASR/LLM） */
     APP_CREATE_TASK(app_wifi_task,  "app_wifi",
-                    APP_WIFI_TASK_STACK,  APP_WIFI_TASK_PRIO,  APP_CPU_NET_CORE);
+                    APP_WIFI_TASK_STACK,  APP_WIFI_TASK_PRIO,  APP_CPU_NET_CORE, 0);
     APP_CREATE_TASK(app_net_task,   "app_net",
-                    APP_NET_TASK_STACK,   APP_NET_TASK_PRIO,   APP_CPU_NET_CORE);
+                    APP_NET_TASK_STACK,   APP_NET_TASK_PRIO,   APP_CPU_NET_CORE, 0);
+
+    /* 语音播报任务：只读 Flash 素材 + 写 I2S，不联网，所以放应用核。
+     * 优先级低于按键(4)/音频采集(6)/LVGL，绝不抢界面与录音的 CPU；
+     * 它平时阻塞在 tts 队列上，只有收到“字/停顿”消息才干活。 */
+#if APP_TTS_ENABLE
+    APP_CREATE_TASK(app_tts_task,   "app_tts",
+                    APP_TTS_TASK_STACK,   APP_TTS_TASK_PRIO,   APP_TTS_TASK_CORE, 0);
+#endif
 
     /* Core 1（应用/显示核）：按键业务状态机 + 音频采集 +（LVGL 自己的任务） */
     APP_CREATE_TASK(app_key_task,   "app_key",
-                    APP_KEY_TASK_STACK,   APP_KEY_TASK_PRIO,   APP_CPU_APP_CORE);
+                    APP_KEY_TASK_STACK,   APP_KEY_TASK_PRIO,   APP_CPU_APP_CORE, 0);
     APP_CREATE_TASK(app_audio_task, "app_audio",
-                    APP_AUDIO_TASK_STACK, APP_AUDIO_TASK_PRIO, APP_CPU_APP_CORE);
+                    APP_AUDIO_TASK_STACK, APP_AUDIO_TASK_PRIO, APP_CPU_APP_CORE, 0);
 
-    /* 低功耗轮询（同应用核，最低优先级：只在没人用时才采样/休眠） */
+    /* 低功耗轮询（同应用核，最低优先级：只在没人用时才采样/休眠）。
+     * 这个任务只在 idle 时轮询，不碰 DMA/实时路径，栈可以放 PSRAM。 */
     APP_CREATE_TASK(app_power_task, "app_power",
-                    APP_POWER_TASK_STACK, APP_POWER_TASK_PRIO, APP_POWER_TASK_CORE);
+                    APP_POWER_TASK_STACK, APP_POWER_TASK_PRIO, APP_POWER_TASK_CORE,
+                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
 #undef APP_CREATE_TASK
 

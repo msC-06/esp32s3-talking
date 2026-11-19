@@ -59,6 +59,15 @@
 #endif
 
 /* ============================================================
+ *  0.6 固件版本号
+ *      开机第一行日志会打印它 + 编译时间（__DATE__/__TIME__），
+ *      用来确认烧进板子的是不是最新一版固件（串口日志一对便知）。
+ *      每次要区分一版固件时手动把这个字符串改一下即可；
+ *      编译时间由编译器自动生成，每次重新编译都会变，不用手动维护。
+ * ============================================================ */
+#define APP_FW_VERSION          "1.1.0-memopt"
+
+/* ============================================================
  *  1. WiFi（STA 模式）
  *     SSID / 密码见第 0 节（私有密钥，不写在这里）
  * ============================================================ */
@@ -85,6 +94,14 @@
 #define BAIDU_ASR_CUID          "esp32s3-talking"
 /** 识别请求超时（毫秒） */
 #define BAIDU_ASR_TIMEOUT_MS    20000
+/** 上传阶段（写请求体）的单次写超时（毫秒）。
+ *  @note 正常链路上写 4KB 分块远低于这个值；链路卡死时用它快速失败（而不是干等 20 秒），
+ *        好在失败后立刻把服务端可能已提前返回的错误（如 3302 token 失效）读出来。 */
+#define APP_ASR_UPLOAD_WRITE_TIMEOUT_MS  8000
+/** 请求体没发完时，等“服务端提前返回的错误响应”的超时（毫秒）。
+ *  @note 这时候链路上行已经卡住了，等太久没有意义：给 4 秒拿不到就直接放弃这次连接，
+ *        换新连接重试（比原来的 10 秒快 6 秒，用户感知明显）。 */
+#define APP_ASR_EARLY_RESP_TIMEOUT_MS    4000
 /** 取 token 超时（毫秒）
  *  @note 百度这个接口偶尔会很慢（实测有过握手成功但 10 秒不回数据），
  *        所以给到 12 秒，失败还会换新连接重试一次（见 app_asr.c） */
@@ -102,6 +119,24 @@
  *  等链路恢复再重试，比“没链路也硬试”成功率高得多 */
 #define APP_ASR_WAIT_LINK_MS        15000
 
+/* ---------- 取 token 的可靠性参数（百度 token 接口偶尔很慢/连不上） ---------- */
+
+/** 取 token 最多尝试几次（含首次）：失败会按下面的基准延迟线性退避重试 */
+#define APP_ASR_TOKEN_RETRY_MAX      3
+/** 重试的基准延迟（毫秒）：第 n 次尝试前等 (n-1)*该值（0 / 800 / 1600 ms） */
+#define APP_ASR_TOKEN_RETRY_DELAY_MS 800
+
+/**
+ * token 持久化到 NVS：百度 token 有效期 30 天，存起来跨重启复用，
+ * 绝大多数开机就不用再联网取 token，从根上避开“取不到/超时”的概率。
+ */
+#define APP_ASR_TOKEN_NVS_NAMESPACE  "asrtok"
+#define APP_ASR_TOKEN_NVS_KEY_TOKEN  "tok"
+#define APP_ASR_TOKEN_NVS_KEY_EXPIRE "exp"
+/** 开机时时间还没和网络对时（无法判断是否过期），先信任已存 token 到这个时长（秒），
+ *  到期自动重取；万一其实已过期，识别接口返回 3302 会立刻重取并覆盖。 */
+#define APP_ASR_TOKEN_TRUST_SEC      (7 * 24 * 3600)
+
 /* ============================================================
  *  3. DeepSeek：Chat Completions（LLM）
  *     https://platform.deepseek.com/api_keys
@@ -116,7 +151,7 @@
 /** 请求超时（毫秒） */
 #define APP_LLM_TIMEOUT_MS      30000
 /** 系统提示词 */
-#define APP_LLM_SYSTEM_PROMPT   "你是一个友好的对话助手，请用简洁中文回答。对话请尽可能简短。"
+#define APP_LLM_SYSTEM_PROMPT   "你是一个友好的对话助手，请用简洁中文回答。对话请尽可能简短。语气请尽可能自然友好。"
 /** 限制回复长度（token），LCD 也显示不下太长 */
 #define APP_LLM_MAX_TOKENS      512
 /** 读 HTTP 响应用的缓冲（PSRAM 分配）：回复正文 + tool_calls + usage 都给足 */
@@ -196,6 +231,108 @@
 /** 进入“AI 正在输出”状态后的兜底超时（毫秒）：
  *  万一界面没回报“打完”，也不至于一直锁着按键不让录音 */
 #define APP_CHAT_TYPING_TIMEOUT_MS  90000
+
+/* ============================================================
+ *  3.7 语音播报（TTS，app_tts.c）—— 本地语音素材库 + 队列驱动
+ *
+ *  三层结构（每层只干一件事）：
+ *
+ *    生产者：app_net（LLM 流式增量回调）
+ *        │  app_tts_feed(text)  —— 筛选文本、翻译成“消息”
+ *        ▼
+ *    app_bus 的 tts 队列（64 条 × 8 字节 = 512B 内部 RAM）
+ *        ▼
+ *    消费者：app_tts_task —— 按消息放音 / 停顿 / 收尾
+ *
+ *  消息只有三种（见 app_bus.h 的 app_tts_msg_t）：
+ *      常用汉字 -> CHAR  播这个字的素材
+ *      标点     -> PAUSE 停顿（句末长、句内短）
+ *      生僻字   -> PAUSE 素材库里没有，用短停顿占位
+ *      Markdown -> 丢弃（星号、反引号念出来没有意义）
+ *
+ *  素材从哪来：tools/voice/gen_voice.py 调百度在线合成，用**年轻女声
+ *  “度小鹿”（per=5118）逐字录**，16kHz/16bit 单声道 -> IMA ADPCM 4bit，
+ *  压缩后约 2.75KB/字，打进 Flash 的 voice 分区；播放时按需读一小块解码，
+ *  不占 RAM、不需要 MP3 解码器、不联网。
+ *
+ *  为什么用“逐字素材”而不是整句合成：
+ *    · 全部离线，收到回复立刻出声，没有 0.3~0.8 秒的联网合成等待；
+ *    · 不依赖任何在线服务的额度/可用性；
+ *    · 代价是音调平、多音字只能读最常见的那一读音（这是逐字拼接的固有短板）。
+ * ============================================================ */
+
+/** 1 = 启用语音播报模块（0 = 完全编掉，不影响其它功能） */
+#define APP_TTS_ENABLE              1
+
+/** 素材分区：分区表 partitions.csv 里的 label / 自定义 data 子类型 */
+#define APP_TTS_PARTITION_LABEL     "voice"
+#define APP_TTS_PARTITION_SUBTYPE   0x41
+
+/**
+ * 播报队列长度（条）。
+ *
+ * ⚠️ 这个值不能小：生产者是**网络流式吐字**（几毫秒就吐完一整段），
+ *    消费者是**真人语速播放**（一个字 ~340ms）。一条 150 字的回复，
+ *    网络 0.2 秒就全塞进来了，而喇叭要念 50 秒 —— 队列就是这两者之间的
+ *    “蓄水池”，必须能装下一整条回复的消息，否则后面的字会被丢掉。
+ *
+ *    一条消息 8 字节 × 512 = 4KB，放 **PSRAM**（xQueueCreateWithCaps），
+ *    不占内部 RAM。按 APP_TTS_MAX_CHARS=300 字 + 标点停顿估算，
+ *    最坏 600 条；实际标点密度远低于“逐字都有”，512 条足够。
+ */
+#define APP_TTS_QUEUE_LEN           512
+
+/** 停顿时长（毫秒）。素材本身的字与字之间还有 ~50ms 的天然间隙，不用再加 */
+#define APP_TTS_PAUSE_SENTENCE      100     /*!< 。！？；换行 —— 句子之间 */
+#define APP_TTS_PAUSE_CLAUSE        30     /*!< ，、：—— 句内停顿 */
+#define APP_TTS_PAUSE_SPACE         60     /*!< 空格（英文单词之间） */
+#define APP_TTS_PAUSE_RARE          30      /*!< 生僻字（没有素材，用短停顿占位） */
+
+/**
+ * 一轮播报最多念多少个字。
+ * 300 字 ≈ 100 秒语音（3 字/秒），再长就没人听得下去了；
+ * 超出的部分不再入队（用户按键可以随时打断）。
+ */
+#define APP_TTS_MAX_CHARS           300
+
+/**
+ * 单次从 Flash 读多少 ADPCM 字节再解码。
+ *
+ * 8kHz 素材下 512 字节 = 1024 个采样 = 128ms 音频（16kHz 时是 64ms）。
+ * 解码后的单声道缓冲 2KB、立体声缓冲 4KB，都在内部 RAM。
+ */
+#define APP_TTS_ADPCM_BLOCK         512
+
+/**
+ * 喇叭侧 I2S 的固定采样率（与音频驱动的 AUDIO_SAMPLE_RATE_DEFAULT 一致）。
+ *
+ * 素材可以是 8kHz 或 16kHz（包里自带头字段），低于这个值时由 app_tts.c 做
+ * **整数倍上采样**（每个样本重复 N 次）后再送 I2S：时长与音高都不变，
+ * 只是频响上限变成 rate/2。为什么不改 I2S 采样率：录音链路是 16k，
+ * 来回切会让 ES8311 反复重新初始化。
+ */
+#define APP_TTS_OUT_RATE            16000
+
+/** 播报任务：不联网，只读 Flash + 写 I2S，所以放应用核、优先级低于按键与界面 */
+#define APP_TTS_TASK_PRIO           3
+#define APP_TTS_TASK_STACK          4096
+#define APP_TTS_TASK_CORE           APP_CPU_APP_CORE
+
+/** 语音播报开关在 NVS 里的键名（和背光/休眠同属 chatset 命名空间） */
+#define APP_SETTINGS_NVS_KEY_TTS    "tts_on"
+/** 默认是否开启（1 = 开机就播报） */
+#define APP_TTS_DEFAULT_ON          1
+
+/* -------- 音量（设置页滑条，和亮度同一套写法：实时生效 + 松手存 NVS） --------
+ * 音量由 ES8311 的 DAC 增益实现（audio_set_volume），取值范围 0~100，
+ * 开机时在 audio_init() 之后由 app_settings_apply_volume() 应用，
+ * 因为 NVS 读取发生在音频驱动初始化之前。 */
+#define APP_SETTINGS_NVS_KEY_VOLUME     "volume"
+/** 默认音量：与音频驱动的 AUDIO_VOLUME_DEFAULT（60）保持一致，
+ *  这里写字面值是为了不让上层配置头反过来依赖驱动头文件 */
+#define APP_AUDIO_VOLUME_DEFAULT_UI     60
+/** 静音下限：留 0 表示真静音（用户可以拖到底） */
+#define APP_AUDIO_VOLUME_MIN            0
 
 /* ============================================================
  *  4. 对话历史
@@ -487,6 +624,25 @@
 
 /** 一轮自动连接最多试几个候选 AP（避免一个一个试太久、把用户自己的操作挤掉） */
 #define APP_WIFI_TRY_MAX                3
+
+/* ---------- DNS 预热（后台把常用域名的解析结果提前放进 lwip 缓存） ----------
+ *
+ * 为什么需要：lwip 对**每台** DNS 服务器要重试 4 次（约 7 秒）才换下一台，
+ * 热点（尤其手机热点/Windows 电脑热点）的 DNS 转发一慢，光解析域名就要十几秒，
+ * 一次识别能被拖到 20 秒以上。预热任务在空闲/按下录音键时把下面几个域名解析好，
+ * 真正发请求时直接命中缓存（几十微秒）。
+ */
+#define APP_DNS_WARM_ENABLE             1
+/** 预热间隔（毫秒）。lwip 缓存按域名 TTL 过期，60 秒足够覆盖；失败时会 5 秒后重试 */
+#define APP_DNS_WARM_INTERVAL_MS        60000
+/** 需要预热的域名（ASR / LLM / 百度 token；token 走 NVS 缓存很少联网，留着兜底） */
+#define APP_DNS_WARM_HOST_1             "vop.baidu.com"
+#define APP_DNS_WARM_HOST_2             "api.deepseek.com"
+#define APP_DNS_WARM_HOST_3             "aip.baidubce.com"
+/** 预热任务栈（getaddrinfo 内部要 1~2KB，给足余量；放 PSRAM） */
+#define APP_DNS_WARM_TASK_STACK         4096
+/** 预热任务优先级：低于网络任务，纯粹后台干活 */
+#define APP_DNS_WARM_TASK_PRIO          3
 
 /* ---------- WiFi 界面的尺寸/节奏（app_wifi_ui.c） ---------- */
 

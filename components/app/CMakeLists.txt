@@ -32,6 +32,7 @@ endif()
 #     app_net.c                     网络任务：ASR -> LLM
 #     app_asr.c                     百度短语音识别（token 缓存 + 分块 base64 上传）
 #     app_llm.c                     DeepSeek Chat Completions
+#     app_tts.c                     语音播报（百度在线合成 PCM + 流式播放）
 #     app_chat_history.c            最近 10 轮对话历史
 #     app_chat_ui.c                 LVGL 聊天界面（气泡 + 状态栏）
 #     app_gb2312.c                  UTF-8 <-> GB2312 与文本宽度工具
@@ -57,6 +58,7 @@ idf_component_register(
         "app_net.c"
         "app_asr.c"
         "app_llm.c"
+        "app_tts.c"
         "app_chat_history.c"
         "app_chat_ui.c"
         "app_gb2312.c"
@@ -92,6 +94,7 @@ idf_component_register(
         lwip
         heap
         nvs_flash
+        spi_flash
 )
 
 # 生成每个函数的栈用量（.su 文件，放在 build/esp-idf/app/CMakeFiles/__idf_app.dir/ 下）

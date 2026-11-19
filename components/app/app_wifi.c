@@ -27,11 +27,17 @@
 
 #include "my_drivers/net/net.h"
 
+#include "lwip/netdb.h"             /* getaddrinfo：DNS 预热 */
+#include "lwip/inet.h"              /* inet_ntoa：日志里打印解析到的 IP */
+
 #include "esp_log.h"
+#include "esp_attr.h"               /* EXT_RAM_BSS_ATTR */
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h" /* xTaskCreatePinnedToCoreWithCaps：栈放 PSRAM */
 
 static const char *TAG = "APP_WIFI";
 
@@ -71,8 +77,8 @@ static QueueHandle_t     s_req_q = NULL;
 static SemaphoreHandle_t s_lock  = NULL;
 
 /* ---- 扫描结果缓存（界面读它画列表） ---- */
-static app_wifi_ap_t         s_scan_list[APP_WIFI_SCAN_LIST_MAX];
-static app_wifi_ap_t         s_scan_build[APP_WIFI_SCAN_LIST_MAX];   /*!< 组装用，发布时整体拷过去 */
+EXT_RAM_BSS_ATTR static app_wifi_ap_t s_scan_list[APP_WIFI_SCAN_LIST_MAX];
+EXT_RAM_BSS_ATTR static app_wifi_ap_t s_scan_build[APP_WIFI_SCAN_LIST_MAX];   /*!< 组装用，发布时整体拷过去 */
 static int                   s_scan_count   = 0;
 static app_wifi_scan_state_t s_scan_state   = APP_WIFI_SCAN_IDLE;
 static uint32_t              s_scan_version = 0;
@@ -83,10 +89,16 @@ static uint32_t                 s_conn_version = 0;
 static char                     s_conn_msg[96] = "";
 static char                     s_conn_ssid[APP_WIFI_SSID_MAX_LEN + 1] = "";
 
+/* ---- DNS 预热任务句柄 ---- */
+static TaskHandle_t             s_dns_warm_task = NULL;
+
+/** 建 DNS 预热任务（定义在文件后半部分；app_wifi_init 里要用） */
+static void wifi_dns_warm_start(void);
+
 /* ---- 大一点的缓冲一律放静态区：本文件的函数都在 app_wifi_task（栈 5KB）里跑 ---- */
-static net_ap_info_t s_ap_raw[APP_WIFI_SCAN_LIST_MAX];      /*!< net_scan 的原始结果 */
-static wifi_cand_t   s_cands[APP_WIFI_STORE_MAX + 1];       /*!< 自动连接的候选清单 */
-static app_wifi_cred_t s_creds[APP_WIFI_STORE_MAX];         /*!< NVS 名单快照 */
+static net_ap_info_t s_ap_raw[APP_WIFI_SCAN_LIST_MAX];      /*!< net_scan 的原始结果（DMA 红线，留内部 RAM） */
+EXT_RAM_BSS_ATTR static wifi_cand_t   s_cands[APP_WIFI_STORE_MAX + 1];       /*!< 自动连接的候选清单 */
+EXT_RAM_BSS_ATTR static app_wifi_cred_t s_creds[APP_WIFI_STORE_MAX];         /*!< NVS 名单快照 */
 
 /* ============================ 锁 / 小工具 ============================ */
 
@@ -430,6 +442,7 @@ static void wifi_do_connect_request(const wifi_req_t *req)
         app_wifi_store_save(req->ssid, req->password);
         wifi_set_conn_state(APP_WIFI_CONNECT_OK, "连接成功", req->ssid, true);
         wifi_refresh_status(true);
+        app_wifi_dns_warm_kick();       /* 连上了：立刻把 ASR/LLM 的域名解析好 */
         return;
     }
 
@@ -620,7 +633,17 @@ esp_err_t app_wifi_init(void)
     /* NVS 里的 WiFi 名单：只读 flash，不碰射频，先加载好 */
     app_wifi_store_init();
 
-    return net_init();
+    esp_err_t err = net_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "网络初始化失败：%s", esp_err_to_name(err));
+        return err;
+    }
+
+    /* DNS 预热任务：把 ASR/LLM 用到的域名提前解析好，
+     * 真正发请求时直接命中 lwip 缓存，不再花十几秒等域名解析 */
+    wifi_dns_warm_start();
+
+    return ESP_OK;
 }
 
 bool app_wifi_is_connected(void)
@@ -631,6 +654,141 @@ bool app_wifi_is_connected(void)
 const char *app_wifi_ip(void)
 {
     return s_ip;
+}
+
+/* ---- 网络忙碌标记：大流量期间关掉 WiFi 省电，避免下行 ACK/响应被 AP 缓冲丢帧 ---- */
+
+void app_wifi_net_busy_begin(void)
+{
+    (void)net_ps_busy_begin();      /* 未初始化时返回错误，忽略即可 */
+}
+
+void app_wifi_net_busy_end(void)
+{
+    (void)net_ps_busy_end();
+}
+
+/* ============================ DNS 预热 ============================ */
+
+#if APP_DNS_WARM_ENABLE
+
+/**
+ * @brief  后台 DNS 预热任务
+ *
+ * @note   目的：让 ASR/LLM 真正发请求时 **不用等 DNS**。
+ *         背景：lwip 对每台 DNS 服务器要重试 4 次（约 7 秒）才换下一台，
+ *         热点（手机热点尤其明显）的 DNS 转发一慢，解析一个域名就要十几秒，
+ *         一次识别能被拖到 20 秒以上。这里趁空闲（或用户按下录音键时）
+ *         把常用域名先解析好放进 lwip 缓存，请求路径直接命中缓存。
+ *
+ *         只在“已连上”时干活；未连接就每秒看一眼，不空转烧 CPU。
+ *         不占 WiFi 省电锁：预热失败没关系（下次 5 秒后再来），
+ *         省电状态下也懒得为它把射频叫醒。
+ */
+static void wifi_dns_warm_task(void *arg)
+{
+    (void)arg;
+
+    static const char *const hosts[] = {
+        APP_DNS_WARM_HOST_1,
+        APP_DNS_WARM_HOST_2,
+        APP_DNS_WARM_HOST_3,
+    };
+    const int host_n = (int)(sizeof(hosts) / sizeof(hosts[0]));
+
+    bool logged_ok   = false;   /* 本轮连接是否已经打过“预热完成” */
+    bool logged_fail = false;
+
+    for (;;) {
+        if (!net_is_connected()) {
+            logged_ok   = false;
+            logged_fail = false;
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        int     ok_n = 0;
+        int64_t t0   = esp_timer_get_time();
+
+        for (int i = 0; i < host_n; i++) {
+            struct addrinfo  hints;
+            struct addrinfo *res = NULL;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family   = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+
+            int64_t h0 = esp_timer_get_time();
+            int     rc = getaddrinfo(hosts[i], NULL, &hints, &res);
+            int64_t ms = (esp_timer_get_time() - h0) / 1000;
+
+            if (rc == 0 && res != NULL) {
+                struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
+                ESP_LOGD(TAG, "DNS 预热：%s -> %s（%lld ms）", hosts[i],
+                         inet_ntoa(sa->sin_addr), (long long)ms);
+                ok_n++;
+                freeaddrinfo(res);
+            } else {
+                ESP_LOGD(TAG, "DNS 预热失败：%s（rc=%d，%lld ms）", hosts[i], rc, (long long)ms);
+            }
+        }
+
+        int64_t total_ms = (esp_timer_get_time() - t0) / 1000;
+
+        if (ok_n == host_n) {
+            if (!logged_ok) {
+                ESP_LOGI(TAG, "DNS 预热完成：%d/%d 个域名，共 %lld ms（之后识别不用再等 DNS）",
+                         ok_n, host_n, (long long)total_ms);
+                logged_ok = true;
+            }
+            logged_fail = false;
+        } else {
+            if (!logged_fail) {
+                ESP_LOGW(TAG, "DNS 预热：%d/%d 成功（共 %lld ms），5 秒后重试",
+                         ok_n, host_n, (long long)total_ms);
+                logged_fail = true;
+            }
+            logged_ok = false;
+        }
+
+        /* 全成功就睡一个长周期；有失败就短睡重试。
+         * 期间按下录音键会 xTaskNotifyGive 把本次等待提前打断。 */
+        uint32_t wait_ms = (ok_n == host_n) ? APP_DNS_WARM_INTERVAL_MS : 5000;
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
+    }
+}
+
+/** 建预热任务（幂等；失败只是没有预热，不影响其它功能） */
+static void wifi_dns_warm_start(void)
+{
+    if (s_dns_warm_task != NULL) {
+        return;
+    }
+
+    if (xTaskCreatePinnedToCoreWithCaps(wifi_dns_warm_task, "app_dns",
+                                        APP_DNS_WARM_TASK_STACK, NULL,
+                                        APP_DNS_WARM_TASK_PRIO, &s_dns_warm_task,
+                                        APP_CPU_NET_CORE,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        s_dns_warm_task = NULL;
+        ESP_LOGW(TAG, "DNS 预热任务创建失败（内存不足？），不影响其它功能");
+        return;
+    }
+    ESP_LOGI(TAG, "DNS 预热任务已启动（Core %d，优先级 %d，每 %d 秒一次 + 按下录音键时触发）",
+             (int)APP_CPU_NET_CORE, (int)APP_DNS_WARM_TASK_PRIO,
+             APP_DNS_WARM_INTERVAL_MS / 1000);
+}
+
+#else  /* APP_DNS_WARM_ENABLE */
+
+static void wifi_dns_warm_start(void) {}
+
+#endif /* APP_DNS_WARM_ENABLE */
+
+void app_wifi_dns_warm_kick(void)
+{
+    if (s_dns_warm_task != NULL) {
+        (void)xTaskNotifyGive(s_dns_warm_task);
+    }
 }
 
 bool app_wifi_wait_connected(uint32_t timeout_ms)
@@ -734,6 +892,17 @@ void app_wifi_task(void *arg)
 
         bool connected = net_is_connected();
         wifi_refresh_status(connected);
+
+        /* 晚到的成功：手工连接判了失败/超时，但后台其实在几秒后连上了。
+         * 老逻辑只改“状态文字”，不改“连接结果”，界面就一直卡在“连接失败”，
+         * 退出重进才正常（因为退出是靠链路本身在工作）。这里把结果纠正过来。 */
+        if (connected && app_wifi_connect_state() == APP_WIFI_CONNECT_FAIL) {
+            const char *cur = net_get_ssid();
+            if (cur != NULL && strcmp(cur, app_wifi_connect_ssid()) == 0) {
+                ESP_LOGI(TAG, "「%s」后台已连上（此前判过失败），状态纠正为连接成功", cur);
+                wifi_set_conn_state(APP_WIFI_CONNECT_OK, "连接成功", cur, true);
+            }
+        }
 
         if (connected) {
             offline_ms = 0;
