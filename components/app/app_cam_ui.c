@@ -256,18 +256,40 @@ static void cam_dlg_back_cb(lv_event_t *e)
     }
 }
 
+/** 【返回】（选择弹窗）：不要这张图了——丢掉刚缓存的那一帧，回到预览画面 */
+static void cam_dlg_discard_cb(lv_event_t *e)
+{
+    (void)e;
+    cam_dlg_close();
+
+    /* 缓存里的 JPEG 已经没人要了，立刻释放（不做的话这张图会一直占着
+     * PSRAM，直到下次抓拍覆盖或上传；用户点“返回”就是要它消失） */
+    app_vision_clear();
+
+    /* 解冻画面：预览任务下一帧就会重新刷预览（抓拍时被 s_frozen 冻结了） */
+    s_frozen = false;
+
+    app_power_notify_activity();
+    ESP_LOGI(TAG, "用户点【返回】：已丢弃本次抓拍，回到预览画面");
+}
+
 /**
  * @brief  裁一段说明文字（供弹窗用）
+ *
+ * @param  btn_m/cb_m 第三个按钮（只有 DLG_CHOICE 用，其余留 NULL）
  */
 static const char *cam_dlg_text(cam_dlg_t kind, const char **title,
                                 const char **btn_l, lv_event_cb_t *cb_l,
-                                const char **btn_r, lv_event_cb_t *cb_r)
+                                const char **btn_r, lv_event_cb_t *cb_r,
+                                const char **btn_m, lv_event_cb_t *cb_m)
 {
     switch (kind) {
     case DLG_CHOICE:
         *title = "拍到了";
         *btn_l = "直接上传";  *cb_l = cam_dlg_upload_cb;
         *btn_r = "暂存待录音"; *cb_r = cam_dlg_hold_cb;
+        /* 第三个按钮：不发送，丢掉这张图回预览继续取景 */
+        *btn_m = "返回";      *cb_m = cam_dlg_discard_cb;
         return "要把这张图发给 AI，还是先存着，等你说话时一起发？";
 
     case DLG_OVERWRITE:
@@ -316,7 +338,10 @@ static void cam_dlg_open(cam_dlg_t kind)
     lv_event_cb_t cb_l  = NULL;
     const char   *btn_r = NULL;
     lv_event_cb_t cb_r  = NULL;
-    const char   *desc  = cam_dlg_text(kind, &title, &btn_l, &cb_l, &btn_r, &cb_r);
+    const char   *btn_m = NULL;
+    lv_event_cb_t cb_m  = NULL;
+    const char   *desc  = cam_dlg_text(kind, &title, &btn_l, &cb_l,
+                                       &btn_r, &cb_r, &btn_m, &cb_m);
     if (desc == NULL) {
         lvgl_port_unlock();
         return;
@@ -336,9 +361,13 @@ static void cam_dlg_open(cam_dlg_t kind)
     lv_obj_set_style_pad_all(mask, 0, LV_PART_MAIN);
     lv_obj_set_scrollable(mask, false);
 
+    /* 有第三个按钮（返回）时面板加高一行，其余弹窗尺寸不变 */
+    const bool       has_back = (btn_m != NULL && cb_m != NULL);
+    const lv_coord_t btn_row_y = has_back ? -40 : 0;    /* 左右两个按钮上移一行 */
+
     /* 2. 面板 */
     lv_obj_t *panel = lv_obj_create(mask);
-    lv_obj_set_size(panel, 280, 160);
+    lv_obj_set_size(panel, 280, has_back ? 200 : 160);
     lv_obj_center(panel);
     lv_obj_set_style_radius(panel, 10, LV_PART_MAIN);
     lv_obj_set_style_bg_color(panel, lv_color_hex(APP_COLOR_PANEL), LV_PART_MAIN);
@@ -368,11 +397,11 @@ static void cam_dlg_open(cam_dlg_t kind)
     lv_label_set_long_mode(d, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_align(d, LV_ALIGN_TOP_MID, 0, 30);
 
-    /* 5. 按钮（左主操作、右次操作；只有一个时靠右） */
+    /* 5. 按钮（左主操作、右次操作；有第三个按钮时单独占最下面一行） */
     if (btn_l != NULL && cb_l != NULL) {
         lv_obj_t *b = lv_button_create(panel);
         lv_obj_set_size(b, 116, 32);
-        lv_obj_align(b, LV_ALIGN_BOTTOM_LEFT, 4, 0);
+        lv_obj_align(b, LV_ALIGN_BOTTOM_LEFT, 4, btn_row_y);
         lv_obj_set_style_radius(b, 6, LV_PART_MAIN);
         lv_obj_set_style_bg_color(b, lv_color_hex(APP_COLOR_USER_BUBBLE), LV_PART_MAIN);
         lv_obj_add_event_cb(b, cb_l, LV_EVENT_CLICKED, NULL);
@@ -389,13 +418,31 @@ static void cam_dlg_open(cam_dlg_t kind)
     if (btn_r != NULL && cb_r != NULL) {
         lv_obj_t *b = lv_button_create(panel);
         lv_obj_set_size(b, 116, 32);
-        lv_obj_align(b, LV_ALIGN_BOTTOM_RIGHT, -4, 0);
+        lv_obj_align(b, LV_ALIGN_BOTTOM_RIGHT, -4, btn_row_y);
         lv_obj_set_style_radius(b, 6, LV_PART_MAIN);
         lv_obj_set_style_bg_color(b, lv_color_hex(APP_COLOR_AI_BUBBLE), LV_PART_MAIN);
         lv_obj_add_event_cb(b, cb_r, LV_EVENT_CLICKED, NULL);
 
         lv_obj_t *bl = lv_label_create(b);
         lv_label_set_text(bl, btn_r);
+        if (s_font != NULL) {
+            lv_obj_set_style_text_font(bl, s_font, LV_PART_MAIN);
+        }
+        lv_obj_set_style_text_color(bl, lv_color_hex(APP_COLOR_TEXT), LV_PART_MAIN);
+        lv_obj_center(bl);
+    }
+
+    /* 第三个按钮：整行宽的【返回】（不发送，回预览） */
+    if (has_back) {
+        lv_obj_t *b = lv_button_create(panel);
+        lv_obj_set_size(b, 260, 32);
+        lv_obj_align(b, LV_ALIGN_BOTTOM_MID, 0, 0);
+        lv_obj_set_style_radius(b, 6, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(b, lv_color_hex(APP_COLOR_TOPBAR), LV_PART_MAIN);
+        lv_obj_add_event_cb(b, cb_m, LV_EVENT_CLICKED, NULL);
+
+        lv_obj_t *bl = lv_label_create(b);
+        lv_label_set_text(bl, btn_m);
         if (s_font != NULL) {
             lv_obj_set_style_text_font(bl, s_font, LV_PART_MAIN);
         }
