@@ -9,6 +9,7 @@
 #include "app.h"
 #include "app_config.h"
 #include "app_bus.h"
+#include "app_cam_ui.h"
 #include "app_key.h"
 #include "app_audio.h"
 #include "app_wifi.h"
@@ -19,6 +20,7 @@
 #include "app_settings.h"
 #include "app_time.h"
 #include "app_tts.h"
+#include "app_vision.h"
 
 #include "my_drivers/lcd.h"
 #include "my_drivers/audio/audio.h"
@@ -129,6 +131,13 @@ esp_err_t app_start(void)
     /* ---------- 1. 跨任务队列 ---------- */
     ESP_RETURN_ON_ERROR(app_bus_init(), TAG, "队列初始化失败");
 
+    /* ---------- 1.1 图像缓存模块（拍照识图）----------
+     * 只建一把锁 + 一个 2 条的请求队列，不分配任何图像缓冲；
+     * 必须早于 app_net_task（它要读这个队列）。 */
+    if (app_vision_init() != ESP_OK) {
+        ESP_LOGW(TAG, "图像缓存模块初始化失败，拍照识图将不可用");
+    }
+
     /* ---------- 1.5 WiFi 提前初始化 ----------
      * 顶栏那个 WiFi 文字按钮随时可能被点开，它要靠 app_wifi 里的
      * “请求队列 + 互斥锁 + NVS 名单”才能发扫描/连接请求，所以这些必须在**界面建好之前**
@@ -154,6 +163,13 @@ esp_err_t app_start(void)
         return err;
     }
     app_bus_post_chat(CHAT_MSG_STATUS, app_bus_state_text(APP_STATE_IDLE));
+
+    /* ---------- 3.1 拍照预览模块 ----------
+     * 只记字体，不建界面、不开摄像头（相机要等用户点【拍照】才上电，
+     * 省电也省 PSRAM：300KB 帧缓冲只在预览期间存在）。 */
+#if APP_CAM_ENABLE
+    app_cam_ui_init(cn_font);
+#endif
 
     /* ---------- 4. 音频：ES8311/ES7210 + 录音器 ---------- */
     err = audio_init();

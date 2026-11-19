@@ -1,20 +1,57 @@
 /*
  * @file    hzk16_unicode_table.c
- * @brief   Unicode -> GB2312 映射表（本文件由脚本自动生成，请勿手工修改）
+ * @brief   Unicode -> 字库码位 映射表（本文件由脚本自动生成，请勿手工修改）
  *
- * 生成脚本: tools/gen_hzk16_unicode_table.py
- * 码位数量: 7445（GB2312 汉字 + 全角符号，按 Unicode 升序排列，供二分查找）
+ * 生成脚本: tools/gen_font_ext.py
+ * 码位数量: 7482（GB2312 汉字/符号 + ASCII 标点 + GB2312 缺字符号）
+ *
+ * 码位字段约定：
+ *   - 0xA1xx..0xF7xx：GB2312 双字节，偏移 = ((区-1)*94 + (位-1)) * 32
+ *   - 0xFF00|idx     ：扩展字形（35 个），偏移见 fontx 分区 / hzk16_ext_table.c
  */
 
 #include "hzk16_unicode_table.h"
 
-/* 表项 = { Unicode 码点, GB2312 双字节编码 }，升序排列 */
+/* 表项 = { Unicode 码点, 字库码位 }，升序排列，供二分查找 */
 static const hzk16_uni_map_t s_uni_to_gb[] = {
+    { 0x0021, 0xFF01 }, /* ! */
+    { 0x0022, 0xFF02 }, /* " */
+    { 0x0023, 0xFF03 }, /* # */
+    { 0x0024, 0xFF04 }, /* $ */
+    { 0x0025, 0xFF05 }, /* % */
+    { 0x0026, 0xFF06 }, /* & */
+    { 0x0027, 0xFF07 }, /* ' */
+    { 0x0028, 0xFF08 }, /* ( */
+    { 0x0029, 0xFF09 }, /* ) */
+    { 0x002A, 0xFF0A }, /* * */
+    { 0x002B, 0xFF0B }, /* + */
+    { 0x002C, 0xFF0C }, /* , */
+    { 0x002D, 0xFF0D }, /* - */
+    { 0x002E, 0xFF0E }, /* . */
+    { 0x002F, 0xFF0F }, /* / */
+    { 0x003A, 0xFF10 }, /* : */
+    { 0x003B, 0xFF11 }, /* ; */
+    { 0x003C, 0xFF12 }, /* < */
+    { 0x003D, 0xFF13 }, /* = */
+    { 0x003E, 0xFF14 }, /* > */
+    { 0x003F, 0xFF15 }, /* ? */
+    { 0x0040, 0xFF16 }, /* @ */
+    { 0x005B, 0xFF17 }, /* [ */
+    { 0x005C, 0xFF18 }, /* \ */
+    { 0x005D, 0xFF19 }, /* ] */
+    { 0x005E, 0xFF1A }, /* ^ */
+    { 0x005F, 0xFF1B }, /* _ */
+    { 0x0060, 0xFF1C }, /* ` */
+    { 0x007B, 0xFF1D }, /* { */
+    { 0x007C, 0xFF1E }, /* | */
+    { 0x007D, 0xFF1F }, /* } */
+    { 0x007E, 0xFF20 }, /* ~ */
     { 0x00A4, 0xA1E8 }, /* ¤ */
     { 0x00A7, 0xA1EC }, /* § */
     { 0x00A8, 0xA1A7 }, /* ¨ */
     { 0x00B0, 0xA1E3 }, /* ° */
     { 0x00B1, 0xA1C0 }, /* ± */
+    { 0x00B7, 0xFF22 }, /* · */
     { 0x00D7, 0xA1C1 }, /* × */
     { 0x00E0, 0xA8A4 }, /* à */
     { 0x00E1, 0xA8A2 }, /* á */
@@ -159,12 +196,15 @@ static const hzk16_uni_map_t s_uni_to_gb[] = {
     { 0x044E, 0xA7F0 }, /* ю */
     { 0x044F, 0xA7F1 }, /* я */
     { 0x0451, 0xA7D7 }, /* ё */
+    { 0x2013, 0xFF0D }, /* – */
+    { 0x2014, 0xFF21 }, /* — */
     { 0x2015, 0xA1AA }, /* ― */
     { 0x2016, 0xA1AC }, /* ‖ */
     { 0x2018, 0xA1AE }, /* ‘ */
     { 0x2019, 0xA1AF }, /* ’ */
     { 0x201C, 0xA1B0 }, /* “ */
     { 0x201D, 0xA1B1 }, /* ” */
+    { 0x2022, 0xFF23 }, /* • */
     { 0x2026, 0xA1AD }, /* … */
     { 0x2030, 0xA1EB }, /* ‰ */
     { 0x2032, 0xA1E4 }, /* ′ */
@@ -217,6 +257,7 @@ static const hzk16_uni_map_t s_uni_to_gb[] = {
     { 0x226F, 0xA1DB }, /* ≯ */
     { 0x2299, 0xA1D1 }, /* ⊙ */
     { 0x22A5, 0xA1CD }, /* ⊥ */
+    { 0x22EF, 0xA1AD }, /* ⋯ */
     { 0x2312, 0xA1D0 }, /* ⌒ */
     { 0x2460, 0xA2D9 }, /* ① */
     { 0x2461, 0xA2DA }, /* ② */
@@ -7457,7 +7498,6 @@ static const hzk16_uni_map_t s_uni_to_gb[] = {
     { 0xFFE5, 0xA3A4 }, /* ￥ */
 };
 
-/* 私有头文件中声明的访问接口，外部只能拿到只读指针 */
 const hzk16_uni_map_t *hzk16_uni_table_get(void)
 {
     return s_uni_to_gb;

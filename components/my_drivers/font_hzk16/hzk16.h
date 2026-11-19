@@ -2,8 +2,12 @@
  * @file    hzk16.h
  * @brief   HZK16（GB2312 16x16 点阵）中文字库驱动 —— 对外接口
  *
- * 字库来源：自定义 flash 分区 fontbin（见工程根目录 partitions.csv）
- * 读取方式：esp_partition_read 按需读取单个汉字（32 字节），
+ * 字库来源：
+ *   1. fontbin 分区：HZK16 GB2312 点阵（区 1~87，261,696 字节）
+ *   2. fontx  分区：扩展字形（ASCII 半角标点 8x16 + GB2312 缺字符号 —·• 16x16）
+ *   两个分区都由 tools/gen_font_ext.py 从工程根目录的 hzk16.bin 生成，
+ *   CMake 会自动生成并加入烧写列表。
+ * 读取方式：esp_partition_read 按需读取单个字模（32 字节），
  *           **不会把整个字库读进 RAM**（字库约 255 KB，ESP32-S3 的 RAM 装不下也不必要）。
  *
  * 典型用法（应用层）：
@@ -107,8 +111,14 @@ size_t hzk16_utf8_to_gb2312(const char *utf8, char *gb, size_t gb_size);
 /**
  * @brief  获取 LVGL 字体对象（内部静态实例，不要 free）
  *
- * @note   ASCII 等非 GB2312 字符本字库不含点阵，需要通过
- *         hzk16_set_fallback_font() 指定一个西文字体做回退。
+ * @note   字形覆盖范围：
+ *           - GB2312 汉字与全角符号（16x16）；
+ *           - ASCII 标点 ! " # $ % & ' ( ) * + , - . / : ; < = > ? @ [ \ ] ^ _ ` { | } ~
+ *             走**扩展字形**，半角 8x16（比 14px 西文字体更粗更醒目，且和中文同基线）；
+ *           - —（破折号）、·（间隔号）、•（项目符号）走扩展字形，16x16。
+ *         字母、数字、空格等仍不含点阵，需要通过 hzk16_set_fallback_font()
+ *         指定一个西文字体做回退（一般用 &lv_font_montserrat_14）。
+ *         fontx 分区没烧时，扩展字形自动失效并回退，不会画出黑块。
  */
 const lv_font_t *hzk16_get_lv_font(void);
 

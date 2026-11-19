@@ -158,6 +158,27 @@
 #define APP_LLM_RESP_BUF_SIZE   (32 * 1024)
 
 /**
+ * 识图请求（带 base64 图片）用的**第二块**请求体缓冲，同样放 PSRAM 静态区。
+ *
+ * 为什么不直接把上面那块放大：纯文字对话的请求体最大 ~12KB，给它 48KB 纯属浪费
+ * PSRAM；而带图请求的 body 主要是 base64（320x240 JPEG 约 10~16KB，
+ * base64 后 ~14~22KB）+ system + 历史，48KB 足够。
+ * 只有在 s_img_url 非空（这一次请求带图）时才会尝试用它。
+ */
+#define APP_LLM_BODY_BUF_IMG_SIZE   (48 * 1024)
+
+/**
+ * 识图请求使用的模型名。
+ *
+ * @note 识图**不新增链路**：仍然走 DEEPSEEK_API_URL（chat/completions），
+ *       只是把 user 消息的 content 从「字符串」换成
+ *       「[{type:text},{type:image_url}]」这种多模态数组。
+ *       如果你的接入点需要用别的模型名（例如某个兼容 OpenAI 协议的视觉模型），
+ *       只改这一个宏即可，app_llm 的其余逻辑一行都不用动。
+ */
+#define APP_LLM_VISION_MODEL        DEEPSEEK_MODEL
+
+/**
  * 请求体（JSON 字符串）缓冲大小，**放 PSRAM 静态区**（见 app_llm.c 的 s_body_buf）。
  *
  * 为什么不能放内部堆：请求体从「组好」到「HTTP 客户端清理」一直有效，
@@ -180,9 +201,11 @@
 #define APP_LLM_MAX_TOOL_CALLS  2
 
 /** 历史对话正文合计上限（字节）：超出时只带最近几轮。
- *  请求体是 cJSON 建在内部 RAM 里的，10 轮历史能到 20KB+，
+ *  请求体是 cJSON 建在内部 RAM 里的，轮数一多就能到 20KB+，
  *  再叠上 TLS 握手那 ~20KB 会把内部堆挤干（实测内部历史最低只剩 8KB，
- *  之后连 TCP 连接都建不起来 → “Failed to open new connection”）。 */
+ *  之后连 TCP 连接都建不起来 → “Failed to open new connection”）。
+ *  @note 现在只留 APP_CHAT_HISTORY_MAX_ROUNDS(3) 轮，这个预算基本不会触发，
+ *        保留它是为了防“单条消息特别长”的极端情况。 */
 #define APP_LLM_HISTORY_BUDGET  4096
 
 /* ============================================================
@@ -338,9 +361,17 @@
  *  4. 对话历史
  * ============================================================ */
 
-/** 保留最近多少轮对话（1 轮 = user + assistant） */
-#define APP_CHAT_HISTORY_MAX_ROUNDS     10
-/** 历史上限条数（20 条，不含 system） */
+/**
+ * 保留最近多少轮对话（1 轮 = user + assistant）
+ *
+ * @note  2026-11：10 -> 3（需求）。轮数越少，请求体越小、发得越快，
+ *        代价是模型忘得更快。3 轮足以支撑“这句在问什么”的连续追问。
+ * @note  内存账：消息槽位是**内部堆**上的静态数组
+ *        （APP_CHAT_HISTORY_MAX_MSGS x (APP_CHAT_HISTORY_MSG_MAX + 头部)），
+ *        3 轮 = 6 条 ≈ 6.2KB，比 10 轮省下约 14KB 内部 RAM。
+ */
+#define APP_CHAT_HISTORY_MAX_ROUNDS     3
+/** 历史上限条数（6 条，不含 system） */
 #define APP_CHAT_HISTORY_MAX_MSGS       (APP_CHAT_HISTORY_MAX_ROUNDS * 2)
 /** 单条历史消息最大字节数 */
 #define APP_CHAT_HISTORY_MSG_MAX        1024
@@ -727,5 +758,75 @@
 
 /** IMU 唤醒灵敏度档位在 NVS 里的键名（0/1/2，见 APP_POWER_IMU_SENS_*） */
 #define APP_SETTINGS_NVS_KEY_IMU_SENS    "imu_sens"
+
+/* ============================================================
+ *  15. 拍照 + 识图（app_cam_ui.c / app_vision.c）
+ *
+ *  交互：
+ *    【设置】右边的【拍照】按钮 -> 摄像头预览页 -> 按 IO0 抓拍
+ *    -> 弹窗「直接上传 / 暂存」->（A）立刻发识图；（B）回到对话页，
+ *       下一次录音（原有链路：录音 -> 百度 ASR）完成后，把
+ *       「缓存的 JPEG + ASR 文本」一起发给同一个 deepseek-chat 接口。
+ *
+ *  ⚠️ 内存账（全部在 PSRAM，内部 SRAM 一个字节都不占）：
+ *      · 摄像头 fb          2 x 320x240x2 = 300KB（驱动内部，CAMERA_FB_IN_PSRAM）
+ *      · 预览画布缓冲        320x240x2     = 150KB（app_cam_ui 的 s_prev_buf）
+ *      · JPEG 缓存           <= 32KB
+ *      · base64 / data URL   <= 44KB（临时，发完立刻 free）
+ *      · 识图请求体          48KB（静态 PSRAM，见 APP_LLM_BODY_BUF_IMG_SIZE）
+ *    内部 SRAM 的增量只有：预览任务栈（PSRAM）、几个 LVGL 控件。
+ * ============================================================ */
+
+/** 1 = 编译拍照识图功能（0 = 完全编掉，界面上的【拍照】按钮也不建） */
+#define APP_CAM_ENABLE                  1
+
+/** 预览分辨率（GC0308 的 QVGA 档，与屏幕 320x240 一致，不用缩放） */
+#define APP_CAM_PREVIEW_W               320
+#define APP_CAM_PREVIEW_H               240
+/** 预览画布缓冲字节数（RGB565：2 字节/像素）【PSRAM】 */
+#define APP_CAM_PREVIEW_BUF_SIZE        (APP_CAM_PREVIEW_W * APP_CAM_PREVIEW_H * 2)
+
+/**
+ * 预览时是否逐像素交换高低字节。
+ *
+ * 原因：GC0308 的 RGB565 是**大端**（高字节在前），而 LVGL9 的 RGB565 缓冲是
+ * **本机小端**（lcd.c 里 flush 时由 swap_bytes=true 再转成大端发给 ST7789）。
+ * 不交换的话预览会红蓝互换。真机上如果颜色不对，把这个宏改成 0 试试。
+ */
+#define APP_CAM_PREVIEW_BYTE_SWAP       1
+
+/** 预览帧率上限（每帧要 memcpy 150KB + 刷屏，8fps 足够且不抢音频/界面） */
+#define APP_CAM_PREVIEW_FPS             8
+
+/** JPEG 缓存上限（320x240 quality 12 实测 10~16KB，32KB 留足余量）【PSRAM】 */
+#define APP_CAM_JPEG_MAX                (32 * 1024)
+/** JPEG 质量（esp32-camera 的语义：数值越小越清晰，0~63） */
+#define APP_CAM_JPEG_QUALITY            12
+
+/**
+ * 拍照/抓图前要求的最低内部 SRAM 空闲量（字节）。
+ *
+ * 低于它就弹「内存不足」并放弃本次拍照 —— 此时如果继续，
+ * 后面的 TLS 连接（一条要 ~20KB 内部 RAM）会直接建不起来，
+ * 表现为“上传卡死 20 秒后才报错”，比当场提示难排查得多。
+ */
+#define APP_CAM_MEM_MIN_INTERNAL        (25 * 1024)
+
+/** 预览/抓拍任务：栈放 PSRAM（JPEG 编码器对象在栈上，8KB 留足） */
+#define APP_CAM_TASK_STACK              8192
+#define APP_CAM_TASK_PRIO               3       /* 低于音频(6)/按键(4)/网络(5)，不抢实时路径 */
+#define APP_CAM_TASK_CORE               APP_CPU_APP_CORE
+
+/** data URL 前缀（识图接口要求的 base64 内联格式） */
+#define APP_VISION_DATA_URL_PREFIX      "data:image/jpeg;base64,"
+
+/** 分支 A（直接上传）默认问法：只在图片单独发送时使用 */
+#define APP_VISION_PROMPT_DEFAULT       "请用简洁中文描述这张图片的内容。"
+
+/** 上传请求里附带的文本长度上限（含结尾 '\0'） */
+#define APP_VISION_REQ_TEXT_MAX         128
+
+/** 暂存提示气泡的文字上限 */
+#define APP_VISION_BUBBLE_MAX           160
 
 #endif /* __APP_CONFIG_H */

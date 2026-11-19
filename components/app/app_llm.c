@@ -17,7 +17,7 @@
  *   注意：只在“还没往界面送过任何字”时才降级，避免半截流 + 整段拼接造成重复。
  *
  * 对话历史只存 user / assistant 两条：
- *   工具轮次（assistant.tool_calls + tool）**不落历史**。原因是历史满 10 轮会丢弃最老的一对，
+ *   工具轮次（assistant.tool_calls + tool）**不落历史**。原因是历史满上限轮数会丢弃最老的一对，
  *   一旦把 tool_calls 和对应的 tool 消息拆散，DeepSeek 会因为“tool 消息没有对应的
  *   tool_calls”直接返回 400，之后每轮都失败。工具结果的价值已经体现在最终答复里了。
  */
@@ -73,6 +73,18 @@ EXT_RAM_BSS_ATTR static llm_tool_result_t s_tool_results[LLM_TOOL_MAX];
  *        512 字节的局部数组压在网络任务 8KB 栈上不划算。
  */
 EXT_RAM_BSS_ATTR static char s_sys_prompt[APP_LLM_SYSTEM_PROMPT_MAX];
+
+/* ============================ 识图（多模态）上下文 ============================ */
+
+/**
+ * 本次请求要带的图片（`data:image/jpeg;base64,...`），NULL = 纯文字请求。
+ *
+ * @note  只由 app_llm_chat_with_image() 在调用 app_llm_chat_stream() 之前设置、
+ *        之后清空；字符串本体在 PSRAM，指针在本函数返回后就不再被引用
+ *        （cJSON 组 body 时已经把内容拷进去了）。
+ *        【PSRAM】这个指针指向的缓冲由 app_vision 分配/释放，本模块不接管。
+ */
+static const char *s_img_url = NULL;
 
 /* ============================ 流式收包上下文 ============================ */
 
@@ -335,7 +347,25 @@ static const char *llm_system_prompt(void)
 }
 
 /**
+ * @brief  本次请求使用的模型名
+ *
+ * @note   带图时用 APP_LLM_VISION_MODEL，否则 DEEPSEEK_MODEL ——
+ *         两者默认相同（都走 chat/completions），改宏即可切换，不影响其它逻辑。
+ */
+static const char *llm_model(void)
+{
+    return (s_img_url != NULL) ? APP_LLM_VISION_MODEL : DEEPSEEK_MODEL;
+}
+
+/**
  * @brief  往 messages 里放“上下文”：system 提示词 + 历史对话 + 本次提问
+ *
+ * @note   带图时（s_img_url != NULL）本次 user 消息的 content 走多模态数组：
+ *             "content": [
+ *                 {"type":"text","text":"<user_text>"},
+ *                 {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}}
+ *             ]
+ *         不带图时仍是普通字符串 —— 与原来完全一致，纯文字流程零变化。
  */
 static void llm_add_context_messages(cJSON *messages, const char *user_text)
 {
@@ -344,13 +374,29 @@ static void llm_add_context_messages(cJSON *messages, const char *user_text)
     cJSON_AddStringToObject(sys, "content", llm_system_prompt());
     cJSON_AddItemToArray(messages, sys);
 
-    /* 历史对话（最多 10 轮，只含 user/assistant）：
+    /* 历史对话（轮数见 APP_CHAT_HISTORY_MAX_ROUNDS，只含 user/assistant）：
      * 传预算进去，避免请求体把内部 RAM 吃光（见 APP_LLM_HISTORY_BUDGET 注释） */
     app_chat_history_to_json(messages, APP_LLM_HISTORY_BUDGET);
 
     cJSON *user = cJSON_CreateObject();
     cJSON_AddStringToObject(user, "role", "user");
-    cJSON_AddStringToObject(user, "content", user_text);
+
+    if (s_img_url == NULL) {
+        cJSON_AddStringToObject(user, "content", user_text);
+    } else {
+        cJSON *parts = cJSON_AddArrayToObject(user, "content");
+
+        cJSON *text_part = cJSON_CreateObject();
+        cJSON_AddStringToObject(text_part, "type", "text");
+        cJSON_AddStringToObject(text_part, "text", user_text);
+        cJSON_AddItemToArray(parts, text_part);
+
+        cJSON *img_part = cJSON_CreateObject();
+        cJSON_AddStringToObject(img_part, "type", "image_url");
+        cJSON *img_obj = cJSON_AddObjectToObject(img_part, "image_url");
+        cJSON_AddStringToObject(img_obj, "url", s_img_url);
+        cJSON_AddItemToArray(parts, img_part);
+    }
     cJSON_AddItemToArray(messages, user);
 }
 
@@ -401,10 +447,21 @@ static void llm_add_tools(cJSON *root)
 EXT_RAM_BSS_ATTR static char s_body_buf[APP_LLM_BODY_BUF_SIZE];
 
 /**
+ * @brief 带图请求体的静态 PSRAM 缓冲【PSRAM】
+ *
+ * @note  只有“这一次请求带图”时才会用到；纯文字请求仍然只走 s_body_buf，
+ *        不会因为识图功能而多占这块 48KB（它本来就在 PSRAM 里，不挤内部堆）。
+ */
+EXT_RAM_BSS_ATTR static char s_body_buf_img[APP_LLM_BODY_BUF_IMG_SIZE];
+
+/**
  * @brief  把请求体序列化成字符串：优先写进 PSRAM 静态缓冲，装不下才退回内部堆
  *
  * @param  from_heap 输出：true = 返回值是 malloc 出来的，调用者必须 free
- * @return JSON 字符串（指向 s_body_buf 或堆）；失败返回 NULL
+ * @return JSON 字符串（指向静态 PSRAM 缓冲或堆）；失败返回 NULL
+ *
+ * @note   顺序：普通缓冲(20KB) -> 带图缓冲(48KB，仅带图时) -> 堆。
+ *         带图请求的 body 主要是 base64，20KB 装不下，所以要试第二块。
  */
 static char *llm_body_to_string(cJSON *root, bool *from_heap)
 {
@@ -413,10 +470,16 @@ static char *llm_body_to_string(cJSON *root, bool *from_heap)
         return s_body_buf;
     }
 
-    /* 正常不会走到这里（APP_LLM_BODY_BUF_SIZE 已按最坏情况留足）；
-     * 真超了也只是这一次多用点内部堆，不能因此让整轮对话失败。 */
-    ESP_LOGW(TAG, "请求体超过 %d 字节的 PSRAM 缓冲，退回内部堆（本次会临时占内部 RAM）",
-             (int)sizeof(s_body_buf));
+    if (s_img_url != NULL &&
+        cJSON_PrintPreallocated(root, s_body_buf_img, (int)sizeof(s_body_buf_img), 0)) {
+        *from_heap = false;
+        return s_body_buf_img;
+    }
+
+    /* 正常不会走到这里（两块静态缓冲已按最坏情况留足）；
+     * 真超了也只是这一次多用点堆（cJSON 的分配钩子已指向 PSRAM），不会因此失败。 */
+    ESP_LOGW(TAG, "请求体超过静态缓冲（%d / %d 字节），退回堆分配",
+             (int)sizeof(s_body_buf), (int)sizeof(s_body_buf_img));
     *from_heap = true;
     return cJSON_PrintUnformatted(root);
 }
@@ -439,7 +502,7 @@ static char *llm_build_body(const char *user_text, bool stream, bool *from_heap)
     llm_add_context_messages(messages, user_text);
     llm_add_tools(root);                    /* 第 1 轮把工具定义带上 */
 
-    cJSON_AddStringToObject(root, "model", DEEPSEEK_MODEL);
+    cJSON_AddStringToObject(root, "model", llm_model());
     cJSON_AddBoolToObject(root, "stream", stream ? 1 : 0);
     cJSON_AddNumberToObject(root, "max_tokens", APP_LLM_MAX_TOKENS);
 
@@ -496,7 +559,7 @@ static char *llm_build_followup(const char *user_text, const llm_stream_t *st,
         cJSON_AddItemToArray(messages, tool);
     }
 
-    cJSON_AddStringToObject(root, "model", DEEPSEEK_MODEL);
+    cJSON_AddStringToObject(root, "model", llm_model());
     cJSON_AddBoolToObject(root, "stream", stream ? 1 : 0);
     cJSON_AddNumberToObject(root, "max_tokens", APP_LLM_MAX_TOKENS);
 
@@ -992,4 +1055,24 @@ esp_err_t app_llm_chat_stream(const char *user_text, app_llm_delta_cb_t cb, void
 esp_err_t app_llm_chat(const char *user_text, char *reply, size_t reply_size)
 {
     return app_llm_chat_stream(user_text, NULL, NULL, reply, reply_size);
+}
+
+esp_err_t app_llm_chat_with_image(const char *user_text, const char *image_data_url,
+                                  app_llm_delta_cb_t cb, void *cb_ctx,
+                                  char *reply, size_t reply_size)
+{
+    if (image_data_url == NULL || image_data_url[0] == '\0') {
+        /* 没有图片就退回普通对话，行为与调用 app_llm_chat_stream() 完全一致 */
+        return app_llm_chat_stream(user_text, cb, cb_ctx, reply, reply_size);
+    }
+
+    /* 只是“这次请求带图”的临时标记：组 body 时会被读进 JSON，
+     * 请求结束（含流式降级重试）后立刻清掉，绝不会污染下一轮。 */
+    s_img_url = image_data_url;
+    ESP_LOGI(TAG, "识图请求：模型 %s，data URL %u 字符", APP_LLM_VISION_MODEL,
+             (unsigned)strlen(image_data_url));
+
+    esp_err_t err = app_llm_chat_stream(user_text, cb, cb_ctx, reply, reply_size);
+    s_img_url = NULL;
+    return err;
 }

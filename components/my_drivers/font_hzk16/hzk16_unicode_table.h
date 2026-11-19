@@ -3,9 +3,10 @@
  * @brief   Unicode -> GB2312 映射表访问接口（font_hzk16 模块私有头文件）
  *
  * @note    本文件只给 hzk16.c 内部使用，不对外暴露。
- *          表数据由 tools/gen_hzk16_unicode_table.py 自动生成到
- *          hzk16_unicode_table.c 中，并以 static const 形式保存，外部只能通过
- *          下面两个函数拿到只读指针与表长度。
+ *          表数据由 tools/gen_font_ext.py 自动生成到 hzk16_unicode_table.c 中，
+ *          以 static const 形式保存，外部只能通过下面两个函数拿到只读指针与表长度。
+ *          码位字段除了 GB2312 双字节，还可能是“扩展字形”虚拟码 0xFF00|索引
+ *          （见 hzk16_private.h）。
  */
 
 #ifndef __HZK16_UNICODE_TABLE_H

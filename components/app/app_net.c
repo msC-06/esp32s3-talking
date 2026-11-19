@@ -11,6 +11,7 @@
 #include "app_asr.h"
 #include "app_llm.h"
 #include "app_tts.h"                /* 流式增量 -> 语音播报 */
+#include "app_vision.h"             /* 拍照识图：图片缓存 + 上传请求队列 */
 #include "app_wifi.h"
 
 #include "esp_log.h"
@@ -24,6 +25,9 @@ static const char *TAG = "APP_NET";
 
 /** 发请求前最多等 WiFi 多久（毫秒） */
 #define NET_WAIT_WIFI_MS    20000
+/** 等录音数据时的轮询周期（毫秒）：带超时是为了顺带处理识图请求，
+ *  50ms 对“点完【直接上传】到开始发请求”的延迟完全无感 */
+#define NET_POLL_MS         50
 
 /* ============================ 内部状态 ============================ */
 
@@ -35,6 +39,8 @@ static const char *TAG = "APP_NET";
  */
 EXT_RAM_BSS_ATTR static char s_asr_text[APP_TEXT_MAX_LEN];
 EXT_RAM_BSS_ATTR static char s_llm_reply[APP_TEXT_MAX_LEN];
+/** 识图请求的“用户气泡”文本（【图片】+ 提问），放 PSRAM 不占栈 */
+EXT_RAM_BSS_ATTR static char s_vision_bubble[APP_VISION_REQ_TEXT_MAX + 16];
 
 /* ============================ 内部函数 ============================ */
 
@@ -56,6 +62,94 @@ static void net_llm_delta_cb(const char *text, void *ctx)
     app_bus_post_chat(CHAT_MSG_AI_DELTA, text);
     app_tts_feed(text);         /* 语音播报关闭时是空操作 */
 }
+
+/**
+ * @brief  收尾一轮对话：把结果/失败投给状态机，并通知界面“流结束”
+ *
+ * @param  err    LLM 返回码
+ * @param  reply  回复全文（失败时是中文错误说明）
+ */
+static void net_finish_llm(esp_err_t err, const char *reply)
+{
+    if (err == ESP_OK) {
+        app_bus_post_llm(true, reply);
+        app_tts_end();          /* 正文已全部喂给播报，告诉它可以收尾 */
+    } else {
+        ESP_LOGW(TAG, "LLM 失败: %s（%s）", esp_err_to_name(err), reply);
+        app_bus_post_llm(false, reply);
+        app_tts_cancel();
+    }
+    app_bus_post_chat(CHAT_MSG_AI_END, NULL);
+}
+
+/**
+ * @brief  处理“分支 A：直接上传图片”请求（由 app_vision 投递）
+ *
+ * @note   这条路径**不经过 ASR**：图片已经缓存好了，直接把
+ *         「提示文本 + 图片」交给 app_llm 的同一个 chat/completions 链路。
+ *
+ *         为什么要先 app_bus_post_asr(true, ...)：本工程的状态机（app_key_task）
+ *         是靠 ASR 结果来切到 APP_STATE_LLM_REQUEST 的，这里**借用同一条消息**
+ *         让状态走成 “识别成功 -> 等 AI 回复”，从而不用改状态机任何一行。
+ *         界面上也不会重复显示用户气泡（ASR 成功的文本气泡由 net 任务自己投递，
+ *         见下面 app_bus_post_chat(CHAT_MSG_USER, ...)）。
+ *
+ * @return true 处理了一个请求；false 队列里没有请求
+ */
+static bool net_handle_vision_req(void)
+{
+    QueueHandle_t vq = app_vision_queue();
+    if (vq == NULL) {
+        return false;
+    }
+
+    app_vision_req_t req;
+    if (xQueueReceive(vq, &req, 0) != pdTRUE) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "收到识图请求（%u 字节图片）：\"%s\"",
+             (unsigned)app_vision_pending_len(), req.text);
+
+    /* 1. 没网就别试：直接释放图片，避免缓存一直挂着 */
+    if (!app_wifi_is_connected()) {
+        ESP_LOGW(TAG, "WiFi 未连接，放弃本次识图");
+        app_bus_post_asr(false, "WiFi 未连接，请先连接 WiFi");
+        app_vision_clear();                 /* 释放 + 清标记 */
+        app_bus_post_chat(CHAT_MSG_AI_END, NULL);
+        return true;
+    }
+
+    /* 2. 组 data URL（PSRAM）；失败就把缓存清掉，避免泄漏 */
+    char *durl = app_vision_build_data_url(NULL);
+    if (durl == NULL) {
+        ESP_LOGE(TAG, "图片编码失败（内存不足？）");
+        app_bus_post_asr(false, "图片处理失败");
+        app_vision_clear();
+        app_bus_post_chat(CHAT_MSG_AI_END, NULL);
+        return true;
+    }
+
+    /* 3. 先让状态机进入“等 AI 回复”，再让用户气泡上屏 */
+    app_bus_post_asr(true, req.text);
+    snprintf(s_vision_bubble, sizeof(s_vision_bubble), "【图片】%s", req.text);
+    app_bus_post_chat(CHAT_MSG_USER, s_vision_bubble);
+
+    /* 4. 发识图请求：**复用** app_llm 的同一条链路（流式 + 历史 + 工具都在里面） */
+    app_mem_log_brief("识图前");
+    s_llm_reply[0] = '\0';
+    app_mem_peak_begin();
+    esp_err_t err = app_llm_chat_with_image(req.text, durl, net_llm_delta_cb, NULL,
+                                            s_llm_reply, sizeof(s_llm_reply));
+    app_mem_peak_end("识图请求");
+
+    free(durl);                             /* 【PSRAM】临时缓冲，发完立刻释放 */
+    app_vision_clear();                     /* 发送完成（成功或失败）都释放图片缓存 */
+
+    net_finish_llm(err, s_llm_reply);
+    return true;
+}
+
 
 /* ============================ 对外接口 ============================ */
 
@@ -93,8 +187,14 @@ void app_net_task(void *arg)
     for (;;) {
         app_pcm_msg_t msg;
 
-        /* 1. 等一段录音数据（阻塞，不占 CPU） */
-        if (xQueueReceive(q, &msg, portMAX_DELAY) != pdTRUE) {
+        /* 0. 先看有没有“直接上传图片”的请求（拍照弹窗里的分支 A）。
+         *    非阻塞取一次：有就当场走识图 -> 继续下一轮，没有就往下等录音。 */
+        if (net_handle_vision_req()) {
+            continue;
+        }
+
+        /* 1. 等一段录音数据（带超时，好让上面那条识图请求能及时被看到） */
+        if (xQueueReceive(q, &msg, pdMS_TO_TICKS(NET_POLL_MS)) != pdTRUE) {
             continue;
         }
         ESP_LOGI(TAG, "收到录音：%u 字节 / %u ms", (unsigned)msg.bytes, (unsigned)msg.duration_ms);
@@ -131,11 +231,38 @@ void app_net_task(void *arg)
         app_bus_post_chat(CHAT_MSG_USER, s_asr_text);           /* 立刻上屏：用户气泡 */
 
         /* 5. 大模型对话（DeepSeek 流式：正文一段一段通过回调推给界面打字机）。
-         *    历史/工具调用等都在 app_llm 内部处理，这里只管把结果转成总线消息。 */
+         *    历史/工具调用等都在 app_llm 内部处理，这里只管把结果转成总线消息。
+         *
+         *    【拍照识图 · 分支 B】如果用户之前“暂存”了一张图片
+         *    （app_vision 里还挂着缓存），这次就把「ASR 文本 + 图片」一起发：
+         *    仍然调 app_llm 的同一个接口，只是换成带图的那一个重载，
+         *    **没有新增任何大模型调用链路**。
+         *    发送结束后不论成败都释放图片缓存，绝不留悬空指针。 */
         app_mem_log_brief("对话前");
         s_llm_reply[0] = '\0';
-        err = app_llm_chat_stream(s_asr_text, net_llm_delta_cb, NULL,
-                                  s_llm_reply, sizeof(s_llm_reply));
+
+        char *img_url = NULL;
+        if (app_vision_has_pending()) {
+            ESP_LOGI(TAG, "检测到暂存图片（%u 字节），本轮文字 + 图片一起发送",
+                     (unsigned)app_vision_pending_len());
+            img_url = app_vision_build_data_url(NULL);
+            if (img_url == NULL) {
+                ESP_LOGW(TAG, "图片编码失败，本轮退化为纯文字对话");
+                app_vision_clear();
+            }
+        }
+
+        if (img_url != NULL) {
+            app_mem_peak_begin();
+            err = app_llm_chat_with_image(s_asr_text, img_url, net_llm_delta_cb, NULL,
+                                          s_llm_reply, sizeof(s_llm_reply));
+            app_mem_peak_end("识图对话");
+            free(img_url);                  /* 【PSRAM】 */
+            app_vision_clear();             /* 发送完成 -> 释放 JPEG 并清标记 */
+        } else {
+            err = app_llm_chat_stream(s_asr_text, net_llm_delta_cb, NULL,
+                                      s_llm_reply, sizeof(s_llm_reply));
+        }
 
         /* 顺序很重要：先投“结果”，再投“流结束”。
          *   - app_key_task 收到结果时，界面通常还在逐字显示 → 它会先进 AI_TYPING 等着；

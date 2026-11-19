@@ -8,6 +8,7 @@
 #include "app_key.h"
 #include "app_bus.h"
 #include "app_config.h"
+#include "app_cam_ui.h"         /* 拍照页在前台时，IO0 改为“抓拍键” */
 #include "app_power.h"          /* 软省电期间屏蔽录音键（按键只当唤醒） */
 #include "app_tts.h"            /* 按下时打断正在播报的语音（避免回声进麦克风） */
 #include "app_wifi.h"           /* 按下录音键前先看 WiFi 连没连（未连接就不录音、不上传） */
@@ -265,6 +266,25 @@ void app_key_task(void *arg)
 
             switch (key_ev) {
             case APP_KEY_EVENT_PRESS:
+                /*
+                 * 拍照预览页在前台：IO0 在这里被**改判**为“抓拍键”。
+                 *
+                 * 为什么要放在最前面：拍照页已经把界面标记成“二级页”，
+                 * 下面那条 `app_bus_is_ui_page()` 会把按下当成误触直接丢掉；
+                 * 而预览页又必须靠这颗唯一的按键抓拍，所以先在这里分流。
+                 * 抓拍本身不在按键任务里做（JPEG 编码要几十~几百毫秒），
+                 * 只置个标志让预览任务去取帧、编码、弹窗。
+                 *
+                 * 注意：这里**不碰**原有录音逻辑，录音按键的全部行为在
+                 * “不在拍照页”时与本功能加入之前完全一致。
+                 */
+                if (app_cam_ui_is_active()) {
+                    esp_err_t cerr = app_cam_ui_capture();
+                    if (cerr != ESP_OK) {
+                        ESP_LOGD(TAG, "拍照页忽略本次按下: %s", esp_err_to_name(cerr));
+                    }
+                    break;
+                }
                 /*
                  * 软省电中：录音键被屏蔽。
                  * 此时用户按下去的本意几乎一定是“把屏幕弄亮/叫醒设备”，

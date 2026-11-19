@@ -44,6 +44,9 @@ endif()
 #     app_wifi_store.c              连过的 WiFi 名单（SSID+密码）存内部 NVS，最多 10 个
 #     app_wifi_ui.c                 附近 WiFi 列表弹窗 + 小键盘输密码弹窗
 #     app_mem.c                     空闲任务里的内存监控（堆 / PSRAM / LVGL 池）
+#   拍照识图（本次新增）
+#     app_vision.c                  图像缓存状态机（JPEG 在 PSRAM）+ base64 data URL + 上传请求
+#     app_cam_ui.c                  摄像头预览页（LVGL canvas）+ IO0 抓拍 + 上传/暂存弹窗
 #   小游戏（保留）
 #     game_launcher/                游戏管理器 + 主页 + 存档服务
 #     games/game_2048/              2048 游戏
@@ -70,6 +73,8 @@ idf_component_register(
         "app_wifi_store.c"
         "app_wifi_ui.c"
         "app_mem.c"
+        "app_vision.c"
+        "app_cam_ui.c"
         "game_launcher/game_manager.c"
         "game_launcher/launcher_ui.c"
         "game_launcher/save_service.c"
@@ -87,6 +92,8 @@ idf_component_register(
         json
         esp_timer
         esp_wifi
+        # 拍照识图：app_cam_ui.c 直接用 fmt2jpg_cb()（RGB565 -> JPEG）与 camera_fb_t
+        espressif__esp32-camera
     PRIV_REQUIRES
         esp_common
         esp_event

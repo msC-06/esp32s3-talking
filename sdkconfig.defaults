@@ -99,8 +99,16 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # 注意它是**内部 RAM 的静态数组**（不是 PSRAM），别盲目加大：
 # 内部 DIRAM 被它占多了，运行时的任务栈/队列就会分配失败。
 # 运行时空闲任务会打印这个池的占用率，够用就别动，不够再加。
-CONFIG_LV_MEM_SIZE=65536
-CONFIG_LV_MEM_SIZE_KILOBYTES=64
+#
+# 2026-11：64KB -> 32KB。
+#   实测空闲态只用了 ~13KB（64KB 池的 20%），而 LVGL 池是内部 DIRAM 里
+#   最大的一块静态占用 —— 它直接决定 WiFi/TLS 以及**摄像头 DMA** 能不能
+#   拿到连续块（见下面的 CAMERA_DMA_BUFFER_SIZE_MAX）。
+#   32KB 时：空闲 ~40%，聊天+设置页+拍照弹窗等常见峰值 ~60%，仍有 ~30% 余量。
+#   如果哪天 UI 加了很多控件导致报 lv_malloc 失败，按 8KB 一档往上加（40/48KB）。
+#   注意：LV_USE_ASSERT_MALLOC 是打开的，池不够会直接断言停机，别压到极限。
+CONFIG_LV_MEM_SIZE=32768
+CONFIG_LV_MEM_SIZE_KILOBYTES=32
 
 # 允许把 .bss 放到 PSRAM：大块文本缓冲（HTTP 响应、ASR/LLM 文本、工具结果）
 # 用 EXT_RAM_BSS_ATTR 标一下就能放进 8MB PSRAM，给内部 DIRAM 留出运行时余量。
@@ -108,6 +116,29 @@ CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 
 # 允许任务栈分配在 PSRAM（本工程任务栈仍然走内部 RAM，这里只是放宽限制）
 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
+
+# ---------------------------------------------------------------------------
+# 摄像头（GC0308）DMA 缓冲上限：32KB -> 16KB
+#
+# 为什么必须改：esp32-camera 在**非 PSRAM DMA 模式**下要用
+# heap_caps_malloc(size, MALLOC_CAP_DMA) 拿一块**连续的内部 RAM** 做 DMA 乒乓缓冲。
+# 上限 32768 时，QVGA RGB565 实际申请 30720 字节；第二次进拍照页时内部堆
+# 虽然还剩 64KB，但最大连续块只有 28672 字节（被 LVGL 池、WiFi/LWIP、TLS
+# 残留切碎），于是 cam_dma_config() 直接失败：
+#     E cam_dma_config: DMA buffer 30720 Byte malloc failed,
+#       the current largest free block:28672 Byte
+#
+# 改成 16KB 后实际申请 15360 字节（DMA 每 12 行中断一次，QVGA 8fps 下
+# 这点中断开销可以忽略），对连续块的要求减半，反复进出拍照页不再失败。
+# 千万不要为了“少中断”把它调回 32768 —— 那会重新引入这个必现故障。
+#
+# 如果以后还有更极端的情况（例如同时开着 TLS 又进拍照页），还有两条路：
+#   1) CONFIG_CAMERA_PSRAM_DMA=y —— DMA 直接写 PSRAM 帧缓冲，
+#      内部 RAM 一个字节都不用（S3 支持，代价是要做 cache 同步、略慢）；
+#   2) 把拍照页改成“只在开机初始化一次相机、之后一直复用”，
+#      代价是常驻 15KB 内部 RAM + 300KB PSRAM。
+# ---------------------------------------------------------------------------
+CONFIG_CAMERA_DMA_BUFFER_SIZE_MAX=16384
 
 # ---------------------------------------------------------------------------
 # 开发阶段如果想“跳过 TLS 证书校验”（例如设备时间不对导致证书校验失败），

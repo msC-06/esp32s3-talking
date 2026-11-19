@@ -37,10 +37,36 @@ static const char *TAG = "hzk16";
 /** 标准 HZK16 字库有效数据长度：87 * 94 * 32 = 261696 字节 */
 #define HZK16_REQUIRED_BYTES   (HZK16_QU_MAX * HZK16_WEI_PER_QU * HZK16_GLYPH_BYTES)
 
+/* ---- 扩展字形区（fontx 分区）----
+ * 镜像格式（由 tools/gen_font_ext.py 生成）：
+ *   0x00  "HXFX"     魔术字
+ *   0x04  u8  版本
+ *   0x05  u8  格子高度（信息位）
+ *   0x06  u16 字形个数（小端）
+ *   0x08  u32 保留
+ *   0x10  字形数据：第 i 个（i 从 1 开始）在 0x10 + (i-1)*32
+ */
+#define HZK16_EXT_PART_NAME    "fontx"
+#define HZK16_EXT_PART_SUBTYPE ((esp_partition_subtype_t)0x42)
+#define HZK16_EXT_HEADER_BYTES 16U
+#define HZK16_EXT_MAGIC0       'H'
+#define HZK16_EXT_MAGIC1       'X'
+#define HZK16_EXT_MAGIC2       'F'
+#define HZK16_EXT_MAGIC3       'X'
+
 /* ============================ 内部状态（全部 static，不对外暴露） ============================ */
 
 static const esp_partition_t *s_partition = NULL;   /*!< fontbin 分区句柄 */
 static bool                   s_ready     = false;  /*!< 是否初始化成功 */
+
+static const esp_partition_t *s_ext_part  = NULL;   /*!< fontx 分区句柄（可缺省） */
+static bool                   s_ext_ready = false;  /*!< 扩展字形是否可用 */
+static uint32_t               s_ext_count = 0;      /*!< 扩展字形个数 */
+
+bool hzk16_ext_ready(void)
+{
+    return s_ext_ready;
+}
 
 /* ============================ Unicode -> GB2312 ============================ */
 
@@ -61,7 +87,14 @@ uint16_t hzk16_unicode_to_gb(uint32_t unicode)
         uint32_t mid = lo + (hi - lo) / 2U;
         uint16_t key = table[mid].unicode;
         if (key == (uint16_t)unicode) {
-            return table[mid].gb2312;
+            uint16_t code = table[mid].gb2312;
+            /* 扩展字形的点阵在 fontx 分区里。分区没烧（或校验失败）时当成
+             * “字库里没有这个字”，让 LVGL 回退到西文字体 —— 否则会把一片
+             * 全 0xFF 的空白/黑块当成字模画出来。 */
+            if (code >= HZK16_EXT_CODE_BASE && !s_ext_ready) {
+                return 0;
+            }
+            return code;
         }
         if (key < (uint16_t)unicode) {
             lo = mid + 1U;
@@ -202,6 +235,19 @@ esp_err_t hzk16_read_glyph_by_gb(uint16_t gb2312, uint8_t *bitmap_out)
         return ESP_ERR_INVALID_STATE;
     }
 
+    /* ---- 扩展字形：虚拟码 0xFF00|索引，点阵在 fontx 分区 ---- */
+    if (gb2312 >= HZK16_EXT_CODE_BASE) {
+        uint32_t idx = (uint32_t)(gb2312 & 0xFFU);
+        if (!s_ext_ready || s_ext_part == NULL || idx == 0U || idx > s_ext_count) {
+            return ESP_ERR_NOT_FOUND;           /* 交给上层回退（不画黑块） */
+        }
+        uint32_t ext_off = HZK16_EXT_HEADER_BYTES + (idx - 1U) * (uint32_t)HZK16_GLYPH_BYTES;
+        if (ext_off + HZK16_GLYPH_BYTES > s_ext_part->size) {
+            return ESP_ERR_NOT_FOUND;
+        }
+        return esp_partition_read(s_ext_part, ext_off, bitmap_out, HZK16_GLYPH_BYTES);
+    }
+
     uint32_t offset = 0;
     esp_err_t err = hzk16_calc_offset(gb2312, &offset);
     if (err != ESP_OK) {
@@ -283,16 +329,57 @@ esp_err_t hzk16_init(void)
                       "否则汉字不会显示");
     }
 
+    /* ---- 扩展字形区（fontx）：可缺省；缺了只是 ASCII 标点回退到西文字体 ---- */
+    s_ext_part  = NULL;
+    s_ext_ready = false;
+    s_ext_count = 0;
+
+    const esp_partition_t *ext = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, HZK16_EXT_PART_SUBTYPE, HZK16_EXT_PART_NAME);
+    if (ext == NULL) {
+        ESP_LOGW(TAG, "没有 \"%s\" 分区：ASCII 标点（- ~ # * 等）和 —·• 会回退到"
+                      "西文字体（略细略小），其余功能正常", HZK16_EXT_PART_NAME);
+    } else {
+        uint8_t hdr[HZK16_EXT_HEADER_BYTES];
+        memset(hdr, 0, sizeof(hdr));
+        err = esp_partition_read(ext, 0, hdr, sizeof(hdr));
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "读 %s 失败：%s", HZK16_EXT_PART_NAME, esp_err_to_name(err));
+        } else if (hdr[0] != HZK16_EXT_MAGIC0 || hdr[1] != HZK16_EXT_MAGIC1 ||
+                   hdr[2] != HZK16_EXT_MAGIC2 || hdr[3] != HZK16_EXT_MAGIC3) {
+            ESP_LOGW(TAG, "%s 分区头部不是 HXFX（还没烧扩展字库？），跳过",
+                     HZK16_EXT_PART_NAME);
+        } else {
+            uint32_t cnt = (uint32_t)hdr[6] | ((uint32_t)hdr[7] << 8);
+            uint32_t need = HZK16_EXT_HEADER_BYTES + cnt * (uint32_t)HZK16_GLYPH_BYTES;
+            if (cnt == 0U || need > ext->size) {
+                ESP_LOGW(TAG, "%s 内容异常（个数 %u，需要 %u 字节，分区 %u）",
+                         HZK16_EXT_PART_NAME, (unsigned)cnt, (unsigned)need,
+                         (unsigned)ext->size);
+            } else {
+                s_ext_part  = ext;
+                s_ext_count = cnt;
+                s_ext_ready = true;
+                ESP_LOGI(TAG, "扩展字形就绪：%u 个（fontx @0x%08X，%u KB 分区）",
+                         (unsigned)cnt, (unsigned)ext->address,
+                         (unsigned)(ext->size / 1024U));
+            }
+        }
+    }
+
     s_ready = true;
-    ESP_LOGI(TAG, "HZK16 字库就绪（%dx%d，每字 %d 字节，映射表 %u 条）",
+    ESP_LOGI(TAG, "HZK16 字库就绪（%dx%d，每字 %d 字节，映射表 %u 条，扩展 %u 个）",
              HZK16_GLYPH_WIDTH, HZK16_GLYPH_HEIGHT, HZK16_GLYPH_BYTES,
-             (unsigned)hzk16_uni_table_count());
+             (unsigned)hzk16_uni_table_count(), (unsigned)s_ext_count);
     return ESP_OK;
 }
 
 esp_err_t hzk16_deinit(void)
 {
     s_partition = NULL;
+    s_ext_part  = NULL;
+    s_ext_ready = false;
+    s_ext_count = 0;
     s_ready     = false;
     return ESP_OK;
 }

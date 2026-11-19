@@ -1,6 +1,6 @@
 /**
  * @file    app_chat_history.c
- * @brief   对话历史管理实现（最多 10 轮 / 20 条，开机清空）
+ * @brief   对话历史管理实现（轮数见 APP_CHAT_HISTORY_MAX_ROUNDS，开机清空）
  */
 
 #include <string.h>

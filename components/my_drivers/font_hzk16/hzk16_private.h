@@ -9,6 +9,7 @@
 #define __HZK16_PRIVATE_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -16,10 +17,36 @@ extern "C" {
 #endif
 
 /**
+ * 扩展字形用“虚拟码”寻址：0xFF00 | 索引（索引从 1 开始，0 留给“没有这个字”）。
+ *
+ * 为什么需要扩展字形：GB2312 只寻址区 1~87，ASCII 标点（- ~ # * 等）在 GB2312 里
+ * 只有全角形式，映射表里查不到，只能靠 lv_font_montserrat_14 回退，14px 的细标点
+ * 落在 16px 中文行里几乎看不见；—、·、• 这类符号 GB2312 干脆没有。
+ * 扩展字形由 tools/gen_font_ext.py 生成，放在 fontx 分区，
+ * 索引 -> 格子宽度 的对应关系在 hzk16_ext_table.c（同样是脚本生成）。
+ *
+ * 真实 GB2312 码位最大到 0xF7FE，所以 0xFF00 以上不会和它们冲突。
+ */
+#define HZK16_EXT_CODE_BASE   0xFF00u
+
+/** 扩展字形个数（fontx 分区没烧时为 0） */
+uint32_t hzk16_ext_count(void);
+
+/**
+ * @brief  扩展字形的格子宽度
+ * @param  code 虚拟码（>= HZK16_EXT_CODE_BASE）
+ * @return 8（半角）/ 16（全角）；0 表示该码不是合法扩展码
+ */
+uint8_t hzk16_ext_width(uint16_t code);
+
+/** 扩展字形区是否可用（fontx 分区存在且头部校验通过） */
+bool hzk16_ext_ready(void);
+
+/**
  * @brief  把 Unicode 码点转换成 GB2312 双字节编码（查表 + 二分查找）
  *
  * @param  unicode Unicode 码点
- * @return GB2312 编码（高字节在前）；0 表示该字符不在 GB2312 字库里
+ * @return 字库码位（GB2312 双字节，或 0xFF00|扩展索引）；0 表示字库里没有
  */
 uint16_t hzk16_unicode_to_gb(uint32_t unicode);
 

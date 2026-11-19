@@ -41,6 +41,7 @@
 #include "app_tts.h"                /* 设置页：语音播报开关 */
 #include "app_wifi.h"               /* WiFi 连没连：决定“WiFi未连接”提示弹窗要不要自动收起 */
 #include "app_wifi_ui.h"            /* WiFi 文字按钮点开“附近 WiFi”弹窗 */
+#include "app_cam_ui.h"             /* 【拍照】按钮：进入摄像头预览页 */
 
 #include "my_drivers/lcd.h"
 
@@ -1321,6 +1322,57 @@ static lv_obj_t *ui_create_settings_button(lv_obj_t *parent)
     return btn;
 }
 
+/* ============================ 内部函数：【拍照】按钮 ============================ */
+
+#if APP_CAM_ENABLE
+
+/**
+ * @brief  【拍照】被点击：进入摄像头预览页
+ *
+ * @note   真正的取景/抓拍在 app_cam_ui 里做（它自己起预览任务），
+ *         这里只是入口 —— 因此点击不会卡住 LVGL，原有后台逻辑照常运行。
+ */
+static void ui_camera_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    ESP_LOGI(TAG, "点开【拍照】，进入摄像头预览页");
+    app_cam_ui_open();
+}
+
+/**
+ * @brief  创建顶栏【拍照】文字按钮（挂在【设置】右边）
+ *
+ * @param  parent 顶栏里的横向容器（和 WiFi / 设置 同一行，靠 flex 自动排列）
+ * @note   样式与【设置】按钮完全一致：背景全透明，只有按下时给一点浅色底。
+ */
+static lv_obj_t *ui_create_camera_button(lv_obj_t *parent)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_size(btn, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(btn, 0, LV_PART_MAIN);
+    lv_obj_set_style_radius(btn, 4, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(btn, 4, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(btn, 2, LV_PART_MAIN);
+    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN);
+    lv_obj_set_scrollable(btn, false);
+    lv_obj_set_style_bg_color(btn, lv_color_hex(APP_COLOR_WARN), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_30, LV_STATE_PRESSED);
+    lv_obj_add_event_cb(btn, ui_camera_clicked_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, "拍照");
+    if (s_font != NULL) {
+        lv_obj_set_style_text_font(lbl, s_font, LV_PART_MAIN);
+    }
+    lv_obj_set_style_text_color(lbl, lv_color_hex(APP_COLOR_TEXT), LV_PART_MAIN);
+    lv_obj_center(lbl);
+
+    return btn;
+}
+
+#endif /* APP_CAM_ENABLE */
+
 /* ============================ 内部函数：WiFi 文字按钮 ============================ */
 
 /**
@@ -1479,6 +1531,11 @@ esp_err_t app_chat_ui_init(const lv_font_t *cn_font)
     /* 亮度设置已经搬到设置二级页里，这里只留一个“设置”入口 */
     ui_create_settings_button(left_box);
 
+#if APP_CAM_ENABLE
+    /* 【设置】右边新增【拍照】：点开摄像头预览页（见 app_cam_ui.c） */
+    ui_create_camera_button(left_box);
+#endif
+
     s_rec_flag = lv_label_create(topbar);
     lv_label_set_text(s_rec_flag, "待机");
     if (s_font) {
@@ -1579,4 +1636,15 @@ void app_chat_ui_add_message(bool is_user, const char *text)
 bool app_chat_ui_is_ready(void)
 {
     return s_scr != NULL;
+}
+
+void app_chat_ui_show(void)
+{
+    if (s_scr == NULL) {
+        return;
+    }
+    if (lvgl_port_lock(500)) {
+        lv_screen_load(s_scr);
+        lvgl_port_unlock();
+    }
 }

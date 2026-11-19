@@ -21,6 +21,7 @@ idf_component_register(
         "font_hzk16/hzk16.c"
         "font_hzk16/hzk16_lvgl.c"
         "font_hzk16/hzk16_unicode_table.c"
+        "font_hzk16/hzk16_ext_table.c"
     INCLUDE_DIRS
         ".."
     PRIV_REQUIRES

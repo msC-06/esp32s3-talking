@@ -33,6 +33,24 @@ if(EXISTS "${HZK16_SRC_BIN}")
     else()
         message(WARNING "fontbin: 准备字库失败 (rc=${HZK16_PREP_RC})，本次不会烧写字库")
     endif()
+
+    # -----------------------------------------------------------------------
+    # 扩展字形区（fontx）：ASCII 半角标点 + GB2312 缺字符号
+    #   gen_font_ext.py 会从同一份 hzk16.bin 里取出全角字形、压成半角，
+    #   顺便重写两个生成的 C 表（内容没变就不动文件，避免无谓重编译）。
+    # -----------------------------------------------------------------------
+    set(FONTX_FLASH_BIN "${CMAKE_BINARY_DIR}/fontx.bin")
+    execute_process(
+        COMMAND ${python} "${CMAKE_CURRENT_LIST_DIR}/tools/gen_font_ext.py"
+                "${HZK16_SRC_BIN}" "${FONTX_FLASH_BIN}"
+        RESULT_VARIABLE FONTX_PREP_RC)
+
+    if(FONTX_PREP_RC EQUAL 0)
+        esptool_py_flash_to_partition(flash "fontx" "${FONTX_FLASH_BIN}")
+        message(STATUS "fontx: 已加入烧写列表 (${FONTX_FLASH_BIN})")
+    else()
+        message(WARNING "fontx: 生成扩展字库失败 (rc=${FONTX_PREP_RC})，本次不会烧写扩展字形")
+    endif()
 else()
     message(STATUS "fontbin: 未找到 hzk16.bin，跳过（把字库文件放到工程根目录即可）")
 endif()

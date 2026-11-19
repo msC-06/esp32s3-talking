@@ -44,6 +44,16 @@ typedef void (*camera_frame_cb_t)(camera_fb_t *fb);
 esp_err_t camera_init(void);
 
 /**
+ * @brief  以「拍照模式」初始化：320x240 RGB565、双帧缓冲（都在 PSRAM）
+ *
+ * @note   与 camera_init() 的唯一区别是参数：这里固定 QVGA + RGB565，
+ *         供拍照预览页（app_cam_ui）使用。GC0308 没有 JPEG 输出模式，
+ *         所以传感器侧仍然是 RGB565 帧，JPEG 由拍照页软件编码（fmt2jpg_cb）。
+ * @return ESP_OK 成功；其它为 esp_camera_init 的错误码
+ */
+esp_err_t camera_init_photo(void);
+
+/**
  * @brief  反初始化摄像头（并让摄像头掉电）
  */
 esp_err_t camera_deinit(void);

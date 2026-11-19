@@ -72,14 +72,23 @@ static bool hzk16_lv_get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *d
      * 避免取字模时再查一次表 */
     dsc_out->gid.index = (uint32_t)gb;
 
+    /* 格子宽度：GB2312 汉字/全角符号是 16；扩展字形里的 ASCII 标点是半角 8。
+     * 半角字形的点阵只占每行的第 1 个字节（左 8 列），取模时 box_w 会把它裁掉。 */
+    uint16_t cell_w = HZK16_GLYPH_WIDTH;
+    if (gb >= HZK16_EXT_CODE_BASE) {
+        uint8_t ext_w = hzk16_ext_width(gb);
+        if (ext_w != 0U) {
+            cell_w = ext_w;
+        }
+    }
     dsc_out->format     = LV_FONT_GLYPH_FORMAT_A8;   /* 我们的回调输出 A8 */
-    dsc_out->box_w      = HZK16_GLYPH_WIDTH;
+    dsc_out->box_w      = cell_w;
     dsc_out->box_h      = HZK16_GLYPH_HEIGHT;
     /* ★ LVGL 9 的 adv_w 单位是“像素”（不是 1/16 像素！）：
      *   LVGL 在 lv_draw_label 里直接 pos.x += adv_w，
      *   内置字体的 1/16 像素值由 lv_font_fmt_txt 内部 (adv_w + 8) >> 4 转换。
      *   这里如果写成 16*16=256，每个字会前进 256 像素，一行只能显示一个字。 */
-    dsc_out->adv_w      = HZK16_GLYPH_WIDTH;
+    dsc_out->adv_w      = cell_w;
     dsc_out->ofs_x      = 0;
     dsc_out->ofs_y      = 0;
     dsc_out->stride     = 0;                         /* 由 draw_buf 的 stride 决定 */

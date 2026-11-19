@@ -64,6 +64,14 @@ void app_chat_ui_add_message(bool is_user, const char *text);
  */
 bool app_chat_ui_is_ready(void);
 
+/**
+ * @brief  把对话页切回前台（从设置页/拍照页等二级页面返回时调用）
+ *
+ * @note   只做 lv_screen_load()，不重建任何控件，原有对话内容与打字机状态都保留。
+ *         线程安全（内部取 LVGL 锁，锁可重入，可在 LVGL 回调里直接调）。
+ */
+void app_chat_ui_show(void);
+
 #ifdef __cplusplus
 }
 #endif

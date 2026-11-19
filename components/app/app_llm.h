@@ -88,6 +88,27 @@ esp_err_t app_llm_chat_stream(const char *user_text, app_llm_delta_cb_t cb, void
  */
 esp_err_t app_llm_chat(const char *user_text, char *reply, size_t reply_size);
 
+/**
+ * @brief  发起一轮**识图**对话：用户文本 + 一张 JPEG（base64 data URL）
+ *
+ * @param  user_text       提问文本（UTF-8）
+ * @param  image_data_url  `data:image/jpeg;base64,...`（由 app_vision_build_data_url 生成，
+ *                         放在 PSRAM，调用者在本函数返回后自行 free）
+ * @param  cb / cb_ctx / reply / reply_size  同 app_llm_chat_stream()
+ * @return 同 app_llm_chat_stream()
+ *
+ * @note   **不是新链路**：仍然是 app_llm_chat_stream() 这一条路（同一个
+ *         DEEPSEEK_API_URL、同一套 SSE 流式解析、同一份对话历史、同一个 web_search 工具），
+ *         唯一的区别是 user 消息的 content 从「字符串」变成
+ *         「[{type:text},{type:image_url:{url:data:...}}]」多模态数组。
+ *         模型名用 APP_LLM_VISION_MODEL（默认仍是 deepseek-chat）。
+ * @note   只是把 data URL 指针临时存进模块内静态变量，函数返回前一定清掉，
+ *         所以不会出现“上一次的图片混进下一次请求”。
+ */
+esp_err_t app_llm_chat_with_image(const char *user_text, const char *image_data_url,
+                                  app_llm_delta_cb_t cb, void *cb_ctx,
+                                  char *reply, size_t reply_size);
+
 #ifdef __cplusplus
 }
 #endif
